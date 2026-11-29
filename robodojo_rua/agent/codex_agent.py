@@ -130,6 +130,8 @@ def _stage_workspace(
     """Install the non-privileged robot_tools.py & perception_tools.py starter library and initial pixel-grid overlay."""
     template_dir = Path(__file__).resolve().parent / "workspace_template"
     shutil.copyfile(template_dir / "robot_tools.py", run_dir / "robot_tools.py")
+    if (template_dir / "arx5_kinematics.py").is_file():
+        shutil.copyfile(template_dir / "arx5_kinematics.py", run_dir / "arx5_kinematics.py")
     if (template_dir / "perception_tools.py").is_file():
         shutil.copyfile(template_dir / "perception_tools.py", run_dir / "perception_tools.py")
     (run_dir / "_perception").mkdir(exist_ok=True)

@@ -39,6 +39,18 @@ class WristIKTests(TestCase):
                 break
         self.assertLess((rot.inv() * goal).magnitude(), math.radians(.1))
 
+    def test_axial_turn_with_translation_uses_general_ik_not_j6_shortcut(self):
+        # Simultaneous 30-deg axial J6 twist AND 2 cm jaw translation must NOT drop translation!
+        rot = R.from_rotvec([math.radians(30), 0., 0.])
+        jaw_start = np.array(self.pose[:3]) + JAW_OFFSET
+        jaw_goal = jaw_start + np.array([0., 0.02, 0.])
+        goal = [*(jaw_goal - rot.apply(JAW_OFFSET)), *np.roll(rot.as_quat(), 1)]
+        expected = np.array([0.05, 0.02, 0.0, 0.0, 0.0, math.radians(10)])
+        solve = Mock(return_value={"status": "Success", "joint_value": expected.tolist()})
+        result = turn_step(self.pose, goal, self.joints, self.limits, solve)
+        solve.assert_called()
+        np.testing.assert_allclose(result, expected)
+
     def test_non_axial_discards_branch_flip_and_unwraps_equivalent_solution(self):
         target = [*self.pose[:3], *np.roll(R.from_euler("y", 60, degrees=True).as_quat(), 1)]
         bad = {"status": "Success", "joint_value": [0, 0, 3.1, 0, 0, 0]}

@@ -67,18 +67,19 @@ and leave the pan level more than 10 cm to the left of the brush.""",
 
 SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 
+# 1-to-1 dedicated per-task skill routing (P3: 1 core.md + 11 layout-invariant task skills, zero cross-task coupling)
 TASK_SKILL_FILE = {
-    "align_blocks": "tool_use_bimanual.md",
-    "classify_objects": "bin_sort.md",
-    "hang_mugs": "hook_hang.md",
-    "insert_tubes": "precision_insert.md",
-    "make_toast": "precision_insert.md",
-    "pack_objects_into_box": "oriented_pack.md",
-    "play_Xylophone": "tool_use_bimanual.md",
-    "sort_nesting_dolls_by_size": "stack_and_order.md",
-    "stack_blocks": "stack_and_order.md",
-    "stack_bowls_random": "rim_nesting.md",
-    "sweep_blocks": "tool_use_bimanual.md",
+    "align_blocks": "align_blocks.md",
+    "classify_objects": "classify_objects.md",
+    "hang_mugs": "hang_mugs.md",
+    "insert_tubes": "insert_tubes.md",
+    "make_toast": "make_toast.md",
+    "pack_objects_into_box": "pack_objects_into_box.md",
+    "play_Xylophone": "play_Xylophone.md",
+    "sort_nesting_dolls_by_size": "sort_nesting_dolls_by_size.md",
+    "stack_blocks": "stack_blocks.md",
+    "stack_bowls_random": "stack_bowls_random.md",
+    "sweep_blocks": "sweep_blocks.md",
 }
 
 
@@ -140,7 +141,9 @@ def build_codex_task_prompt(tool: Path, socket: Path, run_dir: Path, seconds: fl
         perception_doc = """
 Core perception & alignment tools (Grounded-SAM2 + table-calibrated Depth Anything V2, RGB-only):
 - rt.segment(queries, cam="head"|"left_wrist"|"right_wrist", box_threshold=0.22): open-vocabulary detection + SAM2 masks + calibrated 3D top_xyz, center_xyz, height_m, size_xy_m, long_axis_yaw_deg, grasp_yaw_deg, recommended_jaw_z, and numbered overlay_path (inspect with view_image!).
-- rt.segment_points(points_uv, cam="head") / rt.depth_3d(points_uv, cam="head") / rt.triangulate(uv_a, cam_a, uv_b, cam_b): targeted pixel segmentation, 3D depth, and two-view triangulation.
+- rt.segment_points(points_uv, cam="head") / rt.depth_3d(points_uv, cam="head") / rt.triangulate(uv_a, cam_a, uv_b, cam_b, max_reproj_px=8.0): targeted segmentation, 3D depth, and gated two-view triangulation (returns gated_ok & max_reproj_err_px).
+- rt.measure_physical_size(query, cam="head"): perspective-invariant physical height (mm) & diameter (mm) via tabletop ray backprojection (for size sorting/nesting).
+- rt.position_observer_arm(obs_arm, target_xyz, mode="insert"|"hang") & rt.relative_pbvs_align(arm, target_xyz, observer_arm=..., task_kind=...): active idle-arm side vantage + closed-loop relative PBVS alignment.
 - rt.visual_diff(before_frame, after_frame, roi_xyxy=None): quantify before/after scene change and save side-by-side diff overlay.
 - rt.wrist_align(arm, query, hover_xyz=None, yaw_deg=0.0, align_yaw=False): eye-in-hand closed-loop alignment using the live wrist camera before descending.
 - rt.pick_aligned(arm, query, rough_xyz, ...) & rt.place_aligned(arm, target_xyz, ...): hover -> wrist_align -> smooth pick/place -> visual_diff verification.
@@ -151,7 +154,10 @@ Prefer starting with rt.segment(...) (or any skill-scoped perception helper list
 Work in {run_dir}. Initial images: {camera_names}. Use Python with import robot_tools as rt (uses OpenCV; no extra pip installs needed).
 Core robot tools: rt.observe(), rt.project(u,v,plane_z), rt.pixel_of(xyz), rt.camera_info(cam),
 rt.project_cam(u,v,plane_z,cam), rt.pixel_of_cam(xyz,cam), rt.crop / rt.collage (supports head & wrist cams),
-rt.pick, rt.pick_world, rt.place_world, rt.reorient_in_hand, rt.move_jaw, rt.dual_move_jaws, rt.reach,
+rt.solve_best_grasp_ik, rt.check_arm_collision, rt.check_pose_collision, rt.rank_candidates,
+rt.move_arm_mode, rt.bimanual_move_to, rt.execute_bimanual_streams,
+rt.pick, rt.pick_world, rt.place_world, rt.execute_pick_place_macro, rt.release_and_retreat, rt.reorient_in_hand,
+rt.pull_closer, rt.table_regrasp, rt.bimanual_handoff, rt.move_jaw, rt.dual_move_jaws, rt.reach,
 rt.park (only for clearance), and rt.return_home (when required). Any additional skill-scoped primitives
 for this task family are listed in the Skill section above; see their Python signatures in robot_tools.py.{perception_doc}
 Batch a coherent action in a single call and inspect its result with view_image before planning the next.

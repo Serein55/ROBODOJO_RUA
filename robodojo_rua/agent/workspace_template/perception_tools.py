@@ -104,6 +104,8 @@ def triangulate(
     cam_a: dict[str, Any],
     uv_b: Sequence[float],
     cam_b: dict[str, Any],
+    *,
+    max_reproj_px: float = 8.0,
 ) -> dict[str, Any]:
     return _call(
         "triangulate",
@@ -118,6 +120,7 @@ def triangulate(
                 "intrinsic_matrix": cam_b["intrinsic_matrix"],
                 "extrinsic_matrix": cam_b["extrinsic_matrix"],
             },
+            "max_reproj_px": float(max_reproj_px),
         },
     )
 
@@ -193,6 +196,26 @@ def measure_rims(
         {
             "frame": frame,
             "query": query,
+            "camera": camera,
+            "box_threshold": float(box_threshold),
+            "save_overlay": save_overlay,
+        },
+    )
+
+
+def measure_physical_size(
+    frame: str,
+    *,
+    query: str | Sequence[str] = "object",
+    camera: dict[str, Any],
+    box_threshold: float = 0.22,
+    save_overlay: str | None = None,
+) -> dict[str, Any]:
+    return _call(
+        "measure_physical_size",
+        {
+            "frame": frame,
+            "query": list(query) if not isinstance(query, str) else query,
             "camera": camera,
             "box_threshold": float(box_threshold),
             "save_overlay": save_overlay,

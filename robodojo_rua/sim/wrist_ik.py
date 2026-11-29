@@ -22,12 +22,15 @@ def turn_step(pose, goal, current, limits, solve):
     jaw = pose[:3] + offset
     translation = goal[:3] + end.apply(JAW_OFFSET) - jaw
 
-    # J6 rotates about link6 +X, which passes through the jaw center. For
-    # an axial turn the other five joints can remain exactly at their readings.
+    # J6 rotates about link6 +X, which passes through the jaw center. For a
+    # pure in-place axial turn (negligible jaw translation) the other five
+    # joints can remain fixed; if translation is also requested, fall through
+    # to the general continuous IK path so translation is never ignored.
     qx, _, _, qw = relative.as_quat()
     twist = 2 * math.atan2(qx, qw)
     axial = Rotation.from_rotvec([twist, 0., 0.])
-    if angle > math.radians(1) and (axial.inv() * relative).magnitude() < math.radians(1):
+    if (angle > math.radians(1) and np.linalg.norm(translation) < 0.003
+            and (axial.inv() * relative).magnitude() < math.radians(1)):
         lo, hi = limits[-1]
         # Test the actual (non-wrapped) command against the finite wrist range.
         wrist = current[-1] + math.remainder(twist, math.tau)

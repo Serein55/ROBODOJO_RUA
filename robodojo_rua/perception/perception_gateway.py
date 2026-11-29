@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import traceback
+from typing import Sequence
 
 import cv2
 import numpy as np
@@ -83,11 +84,24 @@ def _backproject_depth(K: np.ndarray, T: np.ndarray, us: np.ndarray, vs: np.ndar
     return origin[None, :] + z_cam[:, None] * dirs
 
 
+def _project_world_to_uv(K: np.ndarray, T: np.ndarray, xyz: Sequence[float]) -> tuple[float, float]:
+    """Project a 3D world point onto USD camera image coordinates (u, v)."""
+    R = T[:3, :3]
+    origin = T[:3, 3]
+    p_cam = R.T @ (np.asarray(xyz, dtype=float) - origin)
+    z_fwd = -float(p_cam[2])
+    if z_fwd <= 1e-6:
+        return float("nan"), float("nan")
+    u = float(K[0, 0] * (p_cam[0] / z_fwd) + K[0, 2])
+    v = float(K[1, 2] - K[1, 1] * (p_cam[1] / z_fwd))
+    return u, v
+
+
 def _triangulate_two_views(
     uv_a: list[float], K_a: np.ndarray, T_a: np.ndarray,
     uv_b: list[float], K_b: np.ndarray, T_b: np.ndarray,
-) -> tuple[list[float], float]:
-    """Linear least-squares midpoint of two calibrated 3D rays."""
+) -> tuple[list[float], float, dict]:
+    """Linear least-squares midpoint of two calibrated 3D rays with reprojection error metrics."""
     o1, d1_arr = _usd_rays(K_a, T_a, np.array([uv_a[0]], dtype=float), np.array([uv_a[1]], dtype=float))
     o2, d2_arr = _usd_rays(K_b, T_b, np.array([uv_b[0]], dtype=float), np.array([uv_b[1]], dtype=float))
     d1 = d1_arr[0] / np.linalg.norm(d1_arr[0])
@@ -109,7 +123,18 @@ def _triangulate_two_views(
     p2 = o2 + t2 * d2
     mid = 0.5 * (p1 + p2)
     residual = float(np.linalg.norm(p1 - p2))
-    return [float(mid[0]), float(mid[1]), float(mid[2])], residual
+    ray_angle_deg = math.degrees(math.acos(float(np.clip(abs(b), 0.0, 1.0))))
+    ua_r, va_r = _project_world_to_uv(K_a, T_a, mid)
+    ub_r, vb_r = _project_world_to_uv(K_b, T_b, mid)
+    err_a = math.hypot(ua_r - float(uv_a[0]), va_r - float(uv_a[1])) if math.isfinite(ua_r) else 999.0
+    err_b = math.hypot(ub_r - float(uv_b[0]), vb_r - float(uv_b[1])) if math.isfinite(ub_r) else 999.0
+    metrics = {
+        "reproj_err_a_px": round(err_a, 2),
+        "reproj_err_b_px": round(err_b, 2),
+        "max_reproj_err_px": round(max(err_a, err_b), 2),
+        "ray_angle_deg": round(ray_angle_deg, 1),
+    }
+    return [float(mid[0]), float(mid[1]), float(mid[2])], residual, metrics
 
 
 class PerceptionEngine:
@@ -374,12 +399,26 @@ class PerceptionEngine:
             long_yaw = 0.0
             grasp_yaw = 90.0
 
+        # Zero-depth-drift tabletop plane ray-backprojection from bottom mask edge (P1-2)
+        v_bot_thr = float(np.percentile(ys, 90))
+        bot_idx = ys >= v_bot_thr
+        bot_u = float(np.median(xs[bot_idx])) if int(np.sum(bot_idx)) >= 3 else cu
+        bot_v = float(np.percentile(ys, 96))
+        ground_pt, _ = _project_plane_batch(K, T, np.array([bot_u]), np.array([bot_v]), table_z)
+        ground_xyz = (
+            [round(float(ground_pt[0, 0]), 4), round(float(ground_pt[0, 1]), 4), round(float(table_z), 4)]
+            if np.isfinite(ground_pt[0, 0])
+            else [round(float(mid_pt[0, 0]), 4), round(float(mid_pt[0, 1]), 4), round(float(table_z), 4)]
+        )
+
         rec_jaw_z = max(table_z + 0.015, min(top_z - 0.006, table_z + max(0.015, 0.55 * height_m)))
         return {
             "centroid_uv": [round(cu, 1), round(cv, 1)],
+            "bottom_uv": [round(bot_u, 1), round(bot_v, 1)],
             "area_px": area,
             "top_xyz": [round(float(top_pt[0, 0]), 4), round(float(top_pt[0, 1]), 4), round(float(top_z), 4)],
             "center_xyz": [round(float(mid_pt[0, 0]), 4), round(float(mid_pt[0, 1]), 4), round(float(mid_z), 4)],
+            "ground_contact_xyz": ground_xyz,
             "depth_median_xy": [round(float(med_xy[0]), 4), round(float(med_xy[1]), 4)],
             "height_m": round(height_m, 4),
             "size_xy_m": [round(short_len, 4), round(long_len, 4)],
@@ -642,11 +681,19 @@ class PerceptionEngine:
     def handle_triangulate(self, params: dict) -> dict:
         a = params["obs_a"]
         b = params["obs_b"]
-        xyz, residual = _triangulate_two_views(
+        max_reproj_px = float(params.get("max_reproj_px", 8.0))
+        xyz, residual, metrics = _triangulate_two_views(
             a["uv"], np.asarray(a["intrinsic_matrix"], dtype=float), np.asarray(a["extrinsic_matrix"], dtype=float),
             b["uv"], np.asarray(b["intrinsic_matrix"], dtype=float), np.asarray(b["extrinsic_matrix"], dtype=float),
         )
-        return {"xyz": [round(v, 4) for v in xyz], "residual_m": round(residual, 4)}
+        gated_ok = (metrics["max_reproj_err_px"] <= max_reproj_px) and (metrics["ray_angle_deg"] >= 5.0)
+        return {
+            "xyz": [round(v, 4) for v in xyz],
+            "residual_m": round(residual, 4),
+            "gated_ok": bool(gated_ok),
+            "max_reproj_px_limit": max_reproj_px,
+            **metrics,
+        }
 
     def handle_visual_diff(self, params: dict) -> dict:
         before_path = self._resolve_frame(params["before_frame"])
@@ -1034,6 +1081,159 @@ class PerceptionEngine:
             "rims": rims,
         }
 
+    def handle_measure_physical_size(self, params: dict) -> dict:
+        """P1-2 perspective-invariant physical 3D size measurement (zero monocular depth bias).
+
+        Intersects bottom mask edge rays with z=table_surface_z for exact base_xyz & physical_diameter_mm,
+        then intersects the top mask edge ray with the vertical line through base_xyz[:2] to compute
+        true physical_height_mm (free of near-large / far-small perspective distortion).
+        """
+        frame_path = self._resolve_frame(params["frame"])
+        query = params.get("query") or params.get("queries") or "object"
+        queries = [query] if isinstance(query, str) else list(query)
+        box_thr = float(params.get("box_threshold", 0.22))
+        cam = params.get("camera")
+        if not cam or "intrinsic_matrix" not in cam or "extrinsic_matrix" not in cam:
+            raise ValueError("measure_physical_size requires public camera intrinsics/extrinsics")
+        K = np.asarray(cam["intrinsic_matrix"], dtype=float)
+        T = np.asarray(cam["extrinsic_matrix"], dtype=float)
+        table_z = float(cam.get("table_surface_z", 0.765))
+
+        img = Image.open(frame_path).convert("RGB")
+        w, h = img.size
+        text_prompt = " ".join(q.strip().rstrip(".") + "." for q in queries if q.strip())
+        with self.lock, torch.inference_mode():
+            with self._autocast():
+                gd_inputs = self.gd_proc(images=img, text=text_prompt, return_tensors="pt").to(self.device)
+                gd_out = self.gd_model(**gd_inputs)
+            res = self.gd_proc.post_process_grounded_object_detection(
+                gd_out, gd_inputs.input_ids, threshold=box_thr, text_threshold=0.20, target_sizes=[(h, w)],
+            )[0]
+            boxes = res["boxes"].float().cpu().numpy()
+            scores = res["scores"].float().cpu().numpy()
+            labels = res.get("text_labels") or res.get("labels") or []
+            if len(boxes) == 0:
+                return {"frame": frame_path.name, "count": 0, "objects": []}
+
+            order = np.argsort(-scores)
+            keep: list[int] = []
+            for idx in order:
+                b = boxes[idx]
+                dup = False
+                for k in keep:
+                    kb = boxes[k]
+                    ix1, iy1 = max(b[0], kb[0]), max(b[1], kb[1])
+                    ix2, iy2 = min(b[2], kb[2]), min(b[3], kb[3])
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    union = (b[2] - b[0]) * (b[3] - b[1]) + (kb[2] - kb[0]) * (kb[3] - kb[1]) - inter
+                    if union > 0 and inter / union > 0.65:
+                        dup = True
+                        break
+                if not dup:
+                    keep.append(int(idx))
+            boxes = boxes[keep]
+            scores = scores[keep]
+            labels = [str(labels[k]) if k < len(labels) else queries[0] for k in keep]
+
+            sam_in = self.sam_proc(images=img, input_boxes=[boxes.tolist()], return_tensors="pt").to(self.device)
+            with self._autocast():
+                sam_out = self.sam_model(**sam_in, multimask_output=False)
+            post_masks = self.sam_proc.post_process_masks(
+                sam_out.pred_masks.float().cpu(), sam_in["original_sizes"]
+            )[0]
+            self._free_cuda()
+
+        origin = T[:3, 3]
+        R = T[:3, :3]
+        items: list[dict] = []
+        masks_out: list[np.ndarray] = []
+        for idx, (box, score, label) in enumerate(zip(boxes, scores, labels)):
+            raw_m = post_masks[idx]
+            while raw_m.ndim > 2:
+                raw_m = raw_m[0]
+            mask = (raw_m.numpy() > 0.0) if hasattr(raw_m, "numpy") else (np.asarray(raw_m) > 0.0)
+            ys, xs = np.nonzero(mask)
+            if len(xs) < 20:
+                continue
+            masks_out.append(mask)
+
+            # Bottom contact edge -> intersect with z = table_z
+            v_bot_p90 = float(np.percentile(ys, 90))
+            bot_sel = ys >= v_bot_p90
+            bot_xs = xs[bot_sel].astype(float)
+            bot_ys = ys[bot_sel].astype(float)
+            bot_pts, _ = _project_plane_batch(K, T, bot_xs, bot_ys, table_z)
+            valid_b = bot_pts[np.isfinite(bot_pts[:, 0])]
+            if len(valid_b) < 3:
+                continue
+            base_x = float(np.median(valid_b[:, 0]))
+            base_y = float(np.median(valid_b[:, 1]))
+
+            # Horizontal diameter at base_xyz distance using left/right edges at mid-lower band (p50..p85 rows)
+            mid_sel = (ys >= np.percentile(ys, 45)) & (ys <= np.percentile(ys, 85))
+            if int(np.sum(mid_sel)) >= 8:
+                u_left = float(np.percentile(xs[mid_sel], 3))
+                u_right = float(np.percentile(xs[mid_sel], 97))
+                v_mid = float(np.median(ys[mid_sel]))
+                o_l, d_l = _usd_rays(K, T, np.array([u_left, u_right]), np.array([v_mid, v_mid]))
+                # Distance along camera forward axis to base_xyz
+                p_cam_base = R.T @ (np.array([base_x, base_y, table_z]) - origin)
+                z_fwd = max(0.1, -float(p_cam_base[2]))
+                phys_diam_m = abs(u_right - u_left) * z_fwd / float(K[0, 0])
+            else:
+                phys_diam_m = float(np.percentile(valid_b[:, 0], 95) - np.percentile(valid_b[:, 0], 5))
+
+            # Top edge ray -> closest intersection with vertical line (x=base_x, y=base_y, z)
+            v_top = float(np.percentile(ys, 2))
+            top_sel = ys <= float(np.percentile(ys, 10))
+            u_top = float(np.median(xs[top_sel])) if int(np.sum(top_sel)) >= 3 else float(np.mean(xs))
+            o_t, d_t_arr = _usd_rays(K, T, np.array([u_top]), np.array([v_top]))
+            d_t = d_t_arr[0]
+            # Minimize ||(o_xy + t * d_xy) - base_xy||^2
+            denom_xy = float(d_t[0] * d_t[0] + d_t[1] * d_t[1])
+            if denom_xy > 1e-8:
+                t_vert = float(((base_x - o_t[0]) * d_t[0] + (base_y - o_t[1]) * d_t[1]) / denom_xy)
+                top_z = float(o_t[2] + t_vert * d_t[2]) if t_vert > 0 else table_z
+            else:
+                top_z = table_z
+            phys_height_m = max(0.0, min(0.45, top_z - table_z))
+
+            items.append({
+                "id": len(items) + 1,
+                "label": label,
+                "score": round(float(score), 3),
+                "bbox_xyxy": [round(float(v), 1) for v in box],
+                "base_xyz": [round(base_x, 4), round(base_y, 4), round(table_z, 4)],
+                "top_xyz": [round(base_x, 4), round(base_y, 4), round(table_z + phys_height_m, 4)],
+                "physical_height_mm": round(phys_height_m * 1000.0, 1),
+                "physical_diameter_mm": round(phys_diam_m * 1000.0, 1),
+                "height_m": round(phys_height_m, 4),
+                "diameter_m": round(phys_diam_m, 4),
+            })
+
+        # Sort largest-to-smallest by physical height then diameter (convenient for nesting dolls / bowls)
+        items.sort(key=lambda o: (o["physical_height_mm"], o["physical_diameter_mm"]), reverse=True)
+        for rank, obj in enumerate(items, 1):
+            obj["size_rank_desc"] = rank
+
+        host_out, sandbox_path = self._next_overlay_path(params.get("save_overlay"), "phys_size")
+        canvas = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+        for obj in items:
+            x1, y1, x2, y2 = [int(round(v)) for v in obj["bbox_xyxy"]]
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 230, 120), 2)
+            txt = f"#{obj['size_rank_desc']} H={obj['physical_height_mm']:.0f}mm D={obj['physical_diameter_mm']:.0f}mm"
+            cv2.rectangle(canvas, (x1, max(0, y1 - 16)), (min(w - 1, x1 + len(txt) * 7 + 6), y1), (0, 0, 0), -1)
+            cv2.putText(canvas, txt, (x1 + 2, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (120, 255, 160), 1, cv2.LINE_AA)
+        cv2.imwrite(str(host_out), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+
+        return {
+            "frame": frame_path.name,
+            "query": queries,
+            "count": len(items),
+            "overlay_path": sandbox_path,
+            "objects": items,
+        }
+
     def dispatch(self, message: dict) -> dict:
         op = message.get("operation")
         params = message.get("params") or {}
@@ -1055,6 +1255,8 @@ class PerceptionEngine:
             return self.handle_measure_container(params)
         if op == "measure_rims":
             return self.handle_measure_rims(params)
+        if op == "measure_physical_size":
+            return self.handle_measure_physical_size(params)
         raise ValueError(f"Unknown perception operation: {op!r}")
 
 
