@@ -39,7 +39,8 @@ export RUA_DEEPSEEK_KEY_FILE=/path/to/api-key
 
 - **codex**：可在独立工作区编写 Python，调用 `robot_tools` / `perception_tools` 并查看图像；通过 `bubblewrap` 隔离宿主文件与网络。
 - **direct**：仅能调用注册机器人函数；CPU 渲染仅提供头部视角，`make_toast` 需要 RTX。
-- `--max-actions 0` 使用任务原生步数上限；可用 `--model`、`--base-url`、`--seconds`、`--perception` / `--no-perception`、`--perception-gpu` 调整配置，详见 `./run-task.sh --help`。
+- `--max-actions 0` 使用任务原生步数上限；可用 `--model`、`--base-url`、`--seconds`、`--perception` / `--no-perception`、`--perception-gpu`、`--keep-frames` 调整配置，详见 `./run-task.sh --help`。
+- **磁盘空间自动清理**：每回合在三视角录像（`*_continuous_3view.mp4`）编码完成后，会自动清理中间原始帧（`observations/`、`video_frames/`、`video_output_frames/`、`video_cam_*.jpg` 及中间 `cam_head_*.png`），仅保留录像、首尾帧、JSON 结果与日志（约减少 90% 空间占用）；如需保留全部原始帧请加 `--keep-frames`，清理历史记录可用 `./.venv/bin/python scripts/prune_run_frames.py runs/*`。
 - **并发注意**：默认 `ROS_DOMAIN_ID=81`（见 [ros-env.sh](scripts/ros-env.sh)），同机并行跑多个回合需显式隔离 `ROS_DOMAIN_ID`。
 
 ---

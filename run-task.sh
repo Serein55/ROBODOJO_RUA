@@ -26,6 +26,7 @@ Options:
   --perception         Enable host-side Grounded-SAM2 + Depth Anything V2 gateway (default in codex+rtx)
   --no-perception      Disable host-side perception gateway
   --perception-gpu ID  Physical GPU index for host perception gateway (default: same as --gpu)
+  --keep-frames        Keep all raw intermediate PNG/JPG frames after run finishes (default: prune once MP4 is saved)
   --smoke-test         Run 1-step shoulder-jog ROS integration smoke test (codex mode only)
   --list-tasks         List all 11 configured tasks, aliases, and step limits
   -h, --help           Show this help message
@@ -46,6 +47,7 @@ base_url="${RUA_MODEL_BASE_URL:-https://discovery-api.intern-ai.org.cn/v1}"
 key_file="${RUA_DEEPSEEK_KEY_FILE:-$PWD/.runtime/tokenplan.key}"
 perception="${RUA_PERCEPTION:-auto}"
 perception_gpu="${RUA_PERCEPTION_GPU:-}"
+keep_frames="${RUA_KEEP_FRAMES:-0}"
 smoke_test=0
 
 while (($# > 0)); do
@@ -65,6 +67,7 @@ while (($# > 0)); do
         --perception) perception=1; shift ;;
         --no-perception) perception=0; shift ;;
         --perception-gpu) perception_gpu="$2"; shift 2 ;;
+        --keep-frames) keep_frames=1; shift ;;
         --smoke-test) smoke_test=1; shift ;;
         --list-tasks)
             exec "$host_python" robodojo_rua/agent/task_registry.py list
@@ -189,6 +192,9 @@ cleanup() {
             done
         fi
         terminate "$sim_pid"
+    fi
+    if ((keep_frames == 0 && smoke_test == 0)) && [[ -d "$run_dir" ]]; then
+        "$host_python" scripts/prune_run_frames.py --quiet "$run_dir" 2>/dev/null || true
     fi
     "$host_python" -c 'from pathlib import Path; import sys; [Path(p).unlink(missing_ok=True) for p in sys.argv[1:]]' "$socket" "$ipc_dir/command.sock" "$ipc_dir/perception.sock"
     rmdir -- "$ipc_dir" 2>/dev/null || true
