@@ -1,0 +1,27 @@
+name: codex-deepseek
+title: Codex with DeepSeek
+binary: codex
+version: 0.167.2
+min_version: 0.164.0
+default_model: deepseek-flash
+prepare: >-
+  apt-get update
+  && apt-get install -y --no-install-recommends curl ca-certificates
+  && curl -fsSL https://deb.nodesource.com/setup_22.x | bash
+  && apt-get install -y --no-install-recommends nodejs
+  && rm -rf /var/lib/apt/lists/*
+prepare_check: node -e 'if (parseInt(process.versions.node) < 22) process.exit(1)'
+install: npm install -g @openai/codex@{version}
+whitelist:
+  - '^api\.deepseek\.com$'
+  - '^discovery-api\.intern-ai\.org\.cn$'
+credentials:
+  dirname: codex-deepseek
+  filename: config.toml
+  config_env: CODEX_HOME
+  mount_point: /codex-home
+token_env: DEEPSEEK_API_KEY
+version_argv: [codex, --version]
+default_options:
+  effort: low
+entry_point: ../robodojo_rua/agent/codex_deepseek.py

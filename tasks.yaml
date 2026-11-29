@@ -1,0 +1,92 @@
+# 11-task RoboDojo evaluation suite for RoboDojo-OpenRUA.
+# Aliases map user shorthand names to RoboDojo's canonical task_registry names.
+
+tasks:
+  align_blocks:
+    canonical: align_blocks
+    step_lim: 200
+    requires_return_home: true
+    aliases: []
+    category: tool_push
+    summary: Use the set square to push three blocks into a straight aligned row without lifting them.
+
+  classify_objects:
+    canonical: classify_objects
+    step_lim: 1100
+    requires_return_home: true
+    aliases: [classify_object]
+    category: pick_and_place
+    summary: Sort all movable objects by category into the three baskets from left to right.
+
+  hang_mugs:
+    canonical: hang_mugs
+    step_lim: 800
+    requires_return_home: true
+    aliases: []
+    category: precision_hang
+    summary: Hang all three mugs on the mug rack by their handles.
+
+  insert_tubes:
+    canonical: insert_tubes
+    step_lim: 500
+    requires_return_home: true
+    aliases: []
+    category: precision_insert
+    summary: Insert all three tubes upright into the openings of the tube rack.
+
+  make_toast:
+    canonical: make_toast
+    step_lim: 1400
+    requires_return_home: true
+    requires_rtx: true
+    aliases: []
+    category: articulation_and_insert
+    summary: Insert two bread slices upright into the toaster slots and press the toaster lever down.
+
+  pack_objects_into_box:
+    canonical: pack_objects_into_box
+    step_lim: 1300
+    requires_return_home: true
+    aliases: [pack_obj_into_box]
+    category: oriented_packing
+    summary: Pack toy car, hammer, toothbrush, and shoe lengthwise into the box with front sides facing left.
+
+  play_Xylophone:
+    canonical: play_Xylophone
+    step_lim: 500
+    requires_return_home: false
+    aliases: [play_xylophone]
+    category: tool_strike
+    summary: Pick up the mallet and strike every xylophone key from left to right, lifting >2.5 cm between keys.
+
+  sort_nesting_dolls_by_size:
+    canonical: sort_nesting_dolls_by_size
+    step_lim: 1050
+    requires_return_home: true
+    aliases: []
+    category: ordering
+    summary: Arrange the five nesting dolls in a row from left to right, smallest to largest.
+
+  stack_blocks:
+    canonical: stack_blocks
+    step_lim: 550
+    requires_return_home: true
+    aliases: []
+    category: stacking
+    summary: Stack the three blocks into one upright, stable tower.
+
+  stack_bowls_random:
+    canonical: stack_bowls_random
+    step_lim: 800
+    requires_return_home: true
+    aliases: [stack_bowls_rand]
+    category: stacking_clutter
+    summary: Nest all three bowls upright into one stable stack on a cluttered table.
+
+  sweep_blocks:
+    canonical: sweep_blocks
+    step_lim: 1000
+    requires_return_home: true
+    aliases: []
+    category: bimanual_tool_use
+    summary: Use brush and dustpan to sweep all blocks into the dustpan, finishing with dustpan >10 cm left of brush.

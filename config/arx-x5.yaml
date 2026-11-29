@@ -1,0 +1,19 @@
+machine:
+  backend:
+    kind: real
+    ros_distro: jazzy
+    discovery:
+      network: host
+  robot:
+    model: RoboDojo ARX X5
+    description: Two simulated ARX X5 6-DoF arms with parallel grippers in RoboDojo
+  workspace_template: null
+  cameras:
+    list: []
+  notes:
+    joint_state:
+      - 'Use /robodojo/observe (std_srvs/srv/Trigger) for joint state, EE pose, and current image files.'
+    camera:
+      - 'The bridge publishes the head view at /robodojo/cam_head/image/compressed.'
+    joint_trajectory:
+      - 'Use /robodojo/left_j1p or /robodojo/right_j1p (std_srvs/srv/Trigger) for 5-degree jogs, or robotctl act for absolute EE pose / joint targets.'

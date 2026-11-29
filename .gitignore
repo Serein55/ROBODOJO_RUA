@@ -1,0 +1,29 @@
+# Local environments, runtime secrets, and evaluation runs
+.venv/
+.runtime/
+runs/
+*.key
+.env
+.env.*
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Logs, temporary IPC sockets, databases, and media
+*.log
+*.sock
+*.sqlite
+*.sqlite3
+*.mp4
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

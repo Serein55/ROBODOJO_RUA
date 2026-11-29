@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -eo pipefail
+repo_root=$(dirname -- "$(realpath -- "$0")")
+if [[ "$1" == "act" || ( "$#" == 3 && "$2" == --socket ) ]]; then
+    exec /usr/bin/python3 "$repo_root/robodojo_rua/bridge/robotctl_ipc.py" "$@"
+fi
+source "$repo_root/scripts/ros-env.sh"
+exec /usr/bin/python3 "$repo_root/robodojo_rua/bridge/ros_call.py" "$@"
