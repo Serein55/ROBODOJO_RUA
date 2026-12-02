@@ -1,30 +1,33 @@
-# Skill: `pack_objects_into_box`
+# Pack objects into the open box
 
-## 1. Dynamic Scene Schema
-- **Container**: open cardboard box measured via `box = rt.measure_container("cardboard box")` -> true interior floor cavity (`interior_center_xyz`, `safe_drop_bounds`, `floor_z`, `rim_z`) separated from outward-flaring flaps, with outer flaps auto-registered as a 3D keep-out obstacle (`_OBSTACLES["cardboard_box"]`).
-- **Movable objects**: 4 items (`toy car`, `hammer`, `toothbrush`, `shoe`), each with `center_xyz`, `long_axis_yaw_deg`, `size_xy_m`, and **verified front vs back direction** (headlights, hammer head, bristle head, toe box — all must face **left `-X`** inside the box!).
+Pack the toy car, hammer, toothbrush and shoe lengthwise. The grille, hammer head, bristles and toe must face left. Inspect the head crop and the active wrist to distinguish the two ends. Leave room for the remaining items and for withdrawal. Finish with both arms home and both grippers fully open.
 
-## 2. Layout-Adaptive Decision Tree
-- Determine `box_arm = "left" if box["interior_center_xyz"][0] <= 0.0 else "right"`. **EVERY insertion into the box MUST use `box_arm`** so the opposite forearm never sweeps across the tall box flaps!
-- Use `rt.rank_candidates(items, target_xy=box["interior_center_xyz"][:2])` — pack easy same-side items first (zero handoff), then opposite-side items via `rt.table_regrasp(other_arm, obj_z, target_yaw_deg, new_arm=box_arm)` in the open front-center corridor (`y ≈ -0.18..-0.24`).
-- Allocate 4 distinct Y-lanes evenly distributed inside `box["safe_drop_bounds"]` (`sy_min .. sy_max`), keeping `tx ≈ box["interior_center_xyz"][0]`, wider items (shoe, toy car) in outer lanes and slender items (hammer, toothbrush) in inner lanes.
+## Measure the box and choose a grasp
 
-## 3. Macro-Phase Script Blueprint
-1. **Turn 1**: `box = rt.measure_container("cardboard box")` + `rt.segment(["toy car", "hammer", "toothbrush", "shoe"])` + `rt.collage(...)` zoomed crops of all 4 items to confirm exact front-vs-back orientation BEFORE any arm moves.
-2. **Per item (1 macro call)**:
-   - Compute exact `place_yaw_deg` rotating the item's verified **front** to `-X` (180° flip matters!).
-   - If same-side: `rt.execute_pick_place_macro(box_arm, pick_xyz, [tx, lane_y, box["floor_z"]], pick_yaw_deg=grasp_yaw, place_yaw_deg=place_yaw, symmetry="box", container=box, min_reserve_steps=60)` (automatically runs offline 5-capsule whole-arm clearance check + 1.4 cm slip check + `place_in_container`!).
-   - If opposite-side: `rt.table_regrasp(other_arm, pick_z, place_yaw, stage_xy=[0.0, -0.20], new_arm=box_arm)` -> `rt.place_in_container(box_arm, tx, lane_y, yaw_deg=place_yaw, container=box)`.
-   - Inspect `visual_diff` / verify crop after each item to confirm lengthwise orientation, front facing `-X`, and undisturbed box pose.
+1. Call `box = rt.measure_container("cardboard box", safe_margin_m=0.028)` and segment the items. Check the overlay against the visible floor, front wall and raised side flaps. The four `entry_walls` include individual heights and yaw estimates. If a flap is underestimated or the interior is partly hidden, correct the wall geometry from the current calibrated views before attempting a crossing. Re-measure if the box moves.
+2. Choose a reachable lane from the visible interior. Start with a feasible same-side grasp when available. Use a stable midpoint grasp, confirm the object moved with the fingers on the trial lift, and register a measured jaw-local envelope, including any part hanging below or beyond the fingers. An off-center grasp needs its real offset. Keep this envelope through the carry.
+3. When changing arms, stage in free space in front of the box. With `rt.table_regrasp`, continue only after `ok` and `handed_off` are both true. With a manually staged handoff, confirm pickup in the receiver wrist image and check the measured gap.
 
-## 4. Dedicated Perception & Motion Primitives
-- `rt.measure_container("cardboard box")`: separates interior cavity from raised flaps and auto-registers the obstacle box.
-- `rt.check_pose_collision(...)` / `rt.solve_best_grasp_ik(..., symmetry="box")`: 5-capsule whole-arm clearance check (prevents forearm/elbow sweeping box walls!).
-- `rt.place_in_container(arm, tx, ty, yaw_deg=..., container=box, drop_clearance=0.042)`: clamps inside `safe_drop_bounds`, rotates high above flaps, descends with stall-retract protection, releases cleanly, and retracts straight up.
-- `rt.table_regrasp(...)` / `rt.execute_pick_place_macro(...)`.
+## Enter from above a clear edge
 
-## 5. Failure-Mode Checklist
-- **180° Front-vs-Back Mistake**: `long_axis_yaw_deg` is symmetric mod 180°—ALWAYS inspect zoomed crops so headlights / hammer head / bristles / shoe toe genuinely point `-X`!
-- **Grasp long objects near their GEOMETRIC MIDPOINT**: grabbing a hammer near its head leaves a long tail that hits the box walls during descent.
-- **NEVER reach across the box with the opposite arm**: whole-arm capsules will sweep/shift the box. Always hand off via front-center `table_regrasp`.
-- **Budget guard (1300 steps)**: reserve `>= 60` steps for `rt.return_home()`.
+Use `rt.place_in_container` for the **first carry into the box and each subsequent entry**, including after a manually programmed grasp. `rt.execute_pick_place_macro(..., container=box)` uses the same planner. For a custom sequence, preview the entry with the library before moving:
+
+```python
+entry = rt.place_in_container(
+    arm, tx, ty, yaw_deg=place_yaw, container=box,
+    held_size_xy=item_size_xy, held_half_z=item_half_height,
+    preview_only=True,
+)
+if entry["ok"]:
+    print(entry["entry_route"], entry["edge_top_z"], entry["crossing_z"], entry["release_z"])
+    # This executes the checked lift, crossing and guarded descent while holding.
+    result = rt.run(entry["steps"], guards=entry["guards"],
+                    observation_id=entry["observation_id"], plan_digest=entry["plan_digest"])
+```
+
+The default call without `preview_only` also releases and retreats. For the last item pass `final_release=True`. The preview-only plan ends with the object still held; check the execution receipt and visible support before opening.
+
+- The planner first lifts outside the box and checks the direct crossing against the measured wall or flap top along that path. The payload, fingers, wrist camera and forearm must clear the edge. When that route is blocked or unreachable, it previews a detour outside the robot-facing front wall and enters over that edge. Both candidates include the descent. Check `entry_attempts` for the offending link or unreachable waypoint.
+- Crossing height and release height serve different purposes. Choose the drop pose using the visible support and the distance the object hangs below the jaws. A deep descent can wedge the fingers even after a successful crossing. A high release can overturn an unsupported object.
+- If both routes fail, keep holding. Recheck the measured walls, grasp offset, lane and box location. A smaller payload envelope, a lower side crossing or deleting a visible flap solely to pass preview invalidates the clearance check.
+- Stop a descent on tracking loss. Verify the updated box and object pose before another approach. Reserve the gateway's estimated home cost. Preserve full opening through retreat and use `home(release=True)` or `rt.return_home()`.

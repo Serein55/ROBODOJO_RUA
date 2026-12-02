@@ -1,105 +1,109 @@
 # RoboDojo-OpenRUA
 
-用 OpenRUA 和 DeepSeek 控制 RoboDojo 的 ARX X5 双臂机器人，评测 11 个桌面操作任务。所有感知、规划与控制策略严格仅消费仿真公开导出的观测（任务说明、头部/双腕 RGB 图像、公开相机内外参、机器人本体状态与剩余步数），**零真值泄漏**，面向真机 ROS 2 可部署设计。成功率取各回合最终 `episode_success` 的平均值。
+用 OpenRUA 的 Codex 编程 Agent 控制 RoboDojo 中的 ARX X5 双臂，目标是在固定控制步数内完成 11 个桌面任务，并适应新的 seed 和 layout。Agent 在回合工作区写 Python，根据头部和双腕 RGB、相机标定、关节状态及夹爪开度决定下一步。物体定位、轨迹预演和执行守卫由宿主网关提供。当前实测覆盖见下方的[代表性结果](#代表性结果)。
 
----
+## 相对上游的改动
 
-## 系统架构与最新能力
+本机使用 OpenRUA 0.33.1。上游已经支持 Codex、ROS 2、会话存储和 RoboTwin 的双 ARX X5。本仓库直接调用上游的 `CodexConversation`、`Session`、`Execution` 和 `SQLiteStore`，在其上增加以下三部分。[上游对照版本](https://github.com/terminalworld/OpenRUA/tree/1e460cdd6c9ac8e4533e216218f223aa1e951c39) · [本仓库会话入口](robodojo_rua/agent/codex_agent.py)
 
-- **三路 Unix Socket 隔离架构**：Codex 沙盒（`bubblewrap`）与宿主隔离，仅通过只读公开帧目录与三个受控网关交互：
-  - `/command.sock`：动作执行与公开状态查询（[ros_gateway.py](robodojo_rua/sim/ros_gateway.py)）
-  - `/model.sock`：宿主转发 LLM 请求
-  - `/perception.sock`（`--perception` 开启）：宿主非特权视觉感知服务（[perception_gateway.py](robodojo_rua/perception/perception_gateway.py)），集成 GroundingDINO + SAM 2.1 + Depth Anything V2（`bfloat16` + 本地缓存优先），仅读取公开帧，提供开放词分割、在线桌面仿射深度标定、双视角三角化、容器内腔测量（`measure_container`）和圆沿拟合（`measure_rims`）等工具（[perception_tools.py](robodojo_rua/agent/workspace_template/perception_tools.py)）。
-- **最小全局 Prompt + 任务族 Skill 隔离**：[prompts.py](robodojo_rua/agent/prompts.py) 仅保留通用核心原语，任务族复合原语与领域知识完全隔离在 [skills/](robodojo_rua/agent/skills/)（`core.md`、`stack_and_order.md`、`bin_sort.md`、`rim_nesting.md`、`oriented_pack.md`、`precision_insert.md`、`hook_hang.md`、`tool_use_bimanual.md`）。
-- **运动控制与安全增强**（[robot_tools.py](robodojo_rua/agent/workspace_template/robot_tools.py)）：
-  - 实时腕部手眼外参导出（RTX 模式）与双视角三角化 / 立柱高度反推（`vertical_line_z`）；
-  - 3D 障碍物禁行区与抬升优先绕障搬运；
-  - 通用 6-DoF 手腕姿态规划（`reorient_in_hand`、`stand_upright`、`pick_and_stand_upright`、`radial_approach_yaw`）；
-  - 连续余弦 S 曲线流式轨迹控制（`_stream_pose_path`，每步 `<= 1.1 cm`、`<= 8°`，仅在终点停稳）与空闲臂自动避让（`park`），大幅减少停顿式插补抖动和双臂碰撞。
+| 增量 | 本仓库提供的能力 |
+| --- | --- |
+| RoboDojo 接入与评测边界 | 统一启动 Isaac Sim、选择任务与布局、执行原生步数上限。公开观测按字段筛选，宿主单独归档评测结果。 |
+| RGB 感知与受约束执行 | 三视角深度、细特征三角化、版本化障碍快照，以及考虑双臂、持物、剩余步数和归位的轨迹预演与执行。 |
+| 面向操作的编程工作区 | 逐回合隔离 Codex，提供统一 Python 工具、11 份任务 Skill 和任务族原语，保存代码、图像、动作回执与模型会话以便复盘。 |
 
----
+## 从观测到动作
+
+```mermaid
+flowchart LR
+    A["Codex 沙盒<br/>Python 工作区与任务 Skill"]
+    C["CPU 控制网关<br/>公开观测 · 预演 · 执行"]
+    G["GPU 感知网关<br/>分割 · 深度 · 极线匹配"]
+    S["RoboDojo / Isaac Sim<br/>双臂 · 相机 · 评测器"]
+    H["宿主回合目录<br/>会话 · 录像 · 终局评分"]
+    A -->|"observe / preview / run"| C
+    A -->|"segment / query_points"| G
+    C -->|"控制命令"| S
+    S -->|"RGB、标定与本体读数"| C
+    C -->|"公开帧"| G
+    G -->|"带版本的障碍几何"| C
+    G -->|"掩码、尺寸、点位与来源"| A
+    C -->|"观测、预算与停止原因"| A
+    S -->|"私有评测记录"| H
+```
+
+1. **启动与隔离。** 每个回合有独立目录、套接字和 Codex 工作区。宿主将初始头部网格图作为图像输入，并把公共帧目录只读挂载到沙盒。Agent 可在工作区写脚本，经公开控制或感知接口读图、发动作。仿真私有套接字、物体真值、评分和宿主运行目录均在沙盒之外。ROS 2 桥与工作区的 Unix RPC 共用 CPU 网关。[启动器](run-task.sh) · [沙盒挂载](robodojo_rua/agent/sandbox.py) · [公开观测字段](robodojo_rua/bridge/ros_gateway.py)
+2. **从 RGB 量物体。** GroundingDINO 按文本找实例，SAM 2.1 输出掩码。工作区收集同一观测的头部、双腕图像及标定。独立感知卡上的 DA3 用相机内外参联合推理，再用可见桌面样本校正深度，按掩码几何上界限制异常高度。桌面参考来自首帧多视角估计，证据不足时报告名义桌高。测量输出携带深度来源、实际视角数、校正方式和截断标记。[工作区视觉接口](robodojo_rua/agent/workspace_template/robot_vision.py) · [DA3](robodojo_rua/perception/da3_backend.py) · [测量与校正](robodojo_rua/perception/perception_gateway.py) · [桌面估计](robodojo_rua/sim/table_plane.py)
+3. **从像素量细特征。** 对枝尖、杯把边缘等局部特征，`query_points` 在辅助视角沿极线搜索，经单应变换比较 RGB 图像块，再对通过检查的对应点三角化。DA3 深度可辅助排除匹配到后方背景的点。匹配失败时返回深度回退来源。调用方能据此决定是否复核腕图、补视角或修正相对位姿。感知进程还将物体与手工标记整理成盒体、杆体等障碍。几何变化才会同步新的碰撞版本。[极线匹配](robodojo_rua/perception/epipolar_match.py) · [场景快照](robodojo_rua/perception/scene_model.py)
+4. **先预演，再执行。** `rt.preview(plan)` 在 CPU 上计算 IK、双臂和持物胶囊的扫掠碰撞、预计轨迹步数、回零开销及剩余额度，消耗 0 个控制步。工作区可将返回的 `plan_digest`、`observation_id` 连同同一计划交给 `rt.run`。网关逐步执行，按适用守卫检查跟踪误差、开度和预算。网关保存各臂的持物状态，后续 Python 脚本可以接续搬运。[工作区运动接口](robodojo_rua/agent/workspace_template/robot_motion.py) · [CPU 执行器](robodojo_rua/bridge/motion.py) · [ARX X5 运动学](robodojo_rua/agent/workspace_template/arx5_kinematics.py)
+5. **用回执决定下一段。** `execute_tube_macro` 将抓取、转正、搬运、相对视觉修正、插入和撤离纳入单管预算，同一 `attempt_id` 可跨脚本沿用截止步。`plan_hook_hang` 搜索挂杯姿态，`slide_and_release` 根据滑行中的实测夹爪开度决定是否中止。RGB、`gap_mm` 和跟踪误差提供间接证据。它们不能直接测出接触力、承重或是否入座。通用契约和任务 Skill 指导 Agent 选物、检查视图和处理失败。[任务原语](robodojo_rua/agent/workspace_template/task_primitives.py) · [通用契约](robodojo_rua/agent/skills/core.md) · [任务策略](robodojo_rua/agent/skills/)
+
+读取现有帧、查询深度和预演都不会推进仿真，但会占用墙钟时间。移动空闲腕以补视角、视觉伺服的位置修正，以及张爪、撤离和回零都会消耗控制步。
 
 ## 运行
 
-默认从相邻的 `../RoboDojo` 加载仿真，使用项目的 `.venv` 启动 agent；`--perception` 默认使用 `../miniconda3/envs/RoboDojo/bin/python` 加载视觉模型。完整相机评测需要支持 Isaac Sim RTX 渲染的 GPU 节点。
+在已配置的 Linux 宿主上，从仓库根目录运行。启动器默认从 `../RoboDojo` 加载任务，用 `../miniconda3/envs/RoboDojo/bin/python` 运行仿真和感知。可通过 `RUA_ROBODOJO` 和 `RUA_ROBODOJO_PYTHON` 覆盖这两个路径。宿主会话使用 `.venv/bin/python`。本地还需要可用的 Codex、Node、bubblewrap、ROS 2 Jazzy 和对应模型权重。ROS 和沙盒 Python 的准备逻辑位于 [scripts/](scripts/)。
 
 ```bash
 ./run-task.sh --list-tasks
-./.venv/bin/python robodojo_rua/agent/prompts.py --task insert_tubes --mode codex
+./run-task.sh --help
 
-# 推荐配置：Codex + 公开感知网关（支持独立 --perception-gpu 避免与仿真争抢显存）
-export RUA_DEEPSEEK_KEY_FILE=/path/to/api-key
-./run-task.sh --task stack_blocks --mode codex \
-  --gpu 1 --perception --perception-gpu 0 \
-  --seed 0 --layout 0 --renderer rtx --max-actions 0
-
-# Direct 模式（仅调用注册函数）
-./run-task.sh --task stack_blocks --mode direct --gpu 0 --seed 0 --layout 0
+# 示例卡号：GPU 0 用于 RTX，GPU 2 用于感知
+./run-task.sh --task insert_tubes --seed 0 --layout 3 \
+  --auth chatgpt --codex-home .runtime/codex-auth --model gpt-6.2-sol \
+  --effort low --renderer rtx --gpu 0 --perception-gpu 2 --max-actions 0
 ```
 
-- **codex**：可在独立工作区编写 Python，调用 `robot_tools` / `perception_tools` 并查看图像；通过 `bubblewrap` 隔离宿主文件与网络。
-- **direct**：仅能调用注册机器人函数；CPU 渲染仅提供头部视角，`make_toast` 需要 RTX。
-- `--max-actions 0` 使用任务原生步数上限；可用 `--model`、`--base-url`、`--seconds`、`--perception` / `--no-perception`、`--perception-gpu`、`--keep-frames` 调整配置，详见 `./run-task.sh --help`。
-- **磁盘空间自动清理**：每回合在三视角录像（`*_continuous_3view.mp4`）编码完成后，会自动清理中间原始帧（`observations/`、`video_frames/`、`video_output_frames/`、`video_cam_*.jpg` 及中间 `cam_head_*.png`），仅保留录像、首尾帧、JSON 结果与日志（约减少 90% 空间占用）；如需保留全部原始帧请加 `--keep-frames`，清理历史记录可用 `./.venv/bin/python scripts/prune_run_frames.py runs/*`。
-- **并发注意**：默认 `ROS_DOMAIN_ID=81`（见 [ros-env.sh](scripts/ros-env.sh)），同机并行跑多个回合需显式隔离 `ROS_DOMAIN_ID`。
+- **模型与认证。** 示例显式选择 `gpt-6.2-sol`，并要求指定的 Codex 目录已有 `auth.json`。启动器的缺省配置为 `--auth api-key` 和 `deepseek-v4.1-flash-1017`。使用兼容 Responses API 的服务时，可传 `--base-url`、`--key-file` 和 `--model`。
+- **深度后端。** `--depth-backend auto` 根据物理卡号选择。独立感知卡默认 DA3，在感知服务就绪前加载权重。省略 `--perception-gpu` 时感知与渲染共卡，默认 DAv2 以节省显存。可显式传 `da3` 或 `dav2`。深度后端由启动器选择，与 Codex 使用的模型独立。要确认某次测量确实走完三视角和桌面仿射校正，应查该回合 `perception.log` 中的 `mode=da3_3view_posed`、`views=3`、`calibration=table_affine` 及 `clamped` 计数。视角或桌面样本不足时须看该次回执。
+- **DA3 文件。** 源码目录 `.runtime/da3_src` 或 `RUA_DA3_SRC` 应包含 `depth_anything_3/api.py`。项目验证过的权重为 `depth-anything/DA3NESTED-GIANT-LARGE-1.1`，修订号 `b2359bdf726fb44ef62acca04d629dcf158053e7`。将该版本的 `config.json` 和 `model.safetensors` 放在 `.runtime/da3_models/depth-anything/DA3NESTED-GIANT-LARGE-1.1/`，也支持本机 Hugging Face 缓存。[模型加载逻辑](robodojo_rua/perception/da3_backend.py)
+- **预算与策略。** `--max-actions 0` 使用任务原生上限，`--seconds` 单独限制 Agent 墙钟时间。`--no-task-skill` 关闭本任务的专用提示，保留通用契约和工作区工具。`--practice` 允许 Agent 在当前工作区记录经验。
 
----
+## 任务与控制预算
 
-## 当前评测进展（Codex + DeepSeek + Perception）
+| 任务 | 操作 | 控制步上限 |
+| --- | --- | ---: |
+| `align_blocks` | 用三角尺推齐三个方块 | 200 |
+| `classify_objects` | 将物体分类放入三个篮子 | 1100 |
+| `hang_mugs` | 用杯把将三个杯子挂上架 | 800 |
+| `insert_tubes` | 将三根管竖直插入架孔 | 500 |
+| `make_toast` | 两片面包入槽后压下拨杆，要求 RTX | 1400 |
+| `pack_objects_into_box` | 按朝向装入四件物体 | 1300 |
+| `play_Xylophone` | 持槌从左至右敲击全部琴键 | 500 |
+| `sort_nesting_dolls_by_size` | 将五个套娃从小到大排成一行 | 1050 |
+| `stack_blocks` | 将三个方块稳定叠成塔 | 550 |
+| `stack_bowls_random` | 在杂物间将三个碗正向套叠 | 800 |
+| `sweep_blocks` | 双臂持刷、簸箕将方块扫入 | 1000 |
 
-以下为当前已实测的代表性单回合结果（均遵循零真值泄漏）：
+任务注册表将木琴以外的十项任务标记为需要回零。预算需覆盖最后的张爪和双臂返回初始位。任务规范、别名和上限以[任务注册表](tasks.yaml)为准。
 
-| 任务 | 最佳已测结果 | 步数 / 上限 | 备注 |
-|---|---|---|---|
-| `align_blocks` | **Success** | 62 / 200 | 稳定通过 |
-| `classify_objects` | **Success (100)** | 793 / 1100 | 通过 |
-| `play_Xylophone` | **Success** | 154 / 500 | 通过 |
-| `stack_blocks` | **Success (100)** | 394 / 550 | 升级感知与控制后由 `15 -> 100`，耗时缩短 3x |
-| `stack_bowls_random` | `l0`: **Success (100)** / `l1`: `0` | 558 / 800 | `l0` 满分，但 `l1` 远端后中碗超出垂直下抓工作空间 |
-| `insert_tubes` | **40 / 100**（插稳 2/3 管） | 454 / 500 | 通用腕姿规划实现 0 连续 IK 报错，受步数上限卡在最后一管 |
-| `pack_objects_into_box` | **10 / 100** | 1300 / 1300 | 已能装入单物，跨箱搬运时前臂连杆易扫动纸箱 |
-| `hang_mugs` | **0 / 100**（已多次精准贴近/单次挂上未归位） | 750~800 / 800 | 见下文核心瓶颈分析 |
-| `make_toast` / `sort_nesting_dolls_by_size` / `sweep_blocks` | `0`（仅早期基线） | — | 尚未做针对性通用原语迭代 |
+## 代表性结果
 
----
+下表列出历史单回合结果。两个插管布局使用同一源码摘要、`gpt-6.2-sol`、`low` 和 DA3，可直接比较。后续跨脚本截止步修订缺少完整回合结果。现有样本不足以估计跨 seed、跨 layout 通关率。[改进记录与回执](改进方案.md)
 
-## 当前面临的核心问题
+| 任务 | Seed / layout | 结果 | 已用步 / 上限 |
+| --- | --- | --- | ---: |
+| `insert_tubes` | 0 / 3 | 40 分，未通关 | 440 / 500 |
+| `insert_tubes` | 0 / 4 | 100 分，通关 | 458 / 500 |
+| `pack_objects_into_box` | 0 / 1 | RoboDojo 官方 100 分，通关。桥接过程分为 0 | 1276 / 1300 |
+| `pack_objects_into_box` | 0 / 2，改动前 | 官方 25 分，车和鞋入箱，严格回零 | 1244 / 1300 |
+| `pack_objects_into_box` | 0 / 2，入口策略复跑 | 官方 50 分，车、鞋和锤子经正面入箱，严格回零 | 1211 / 1300 |
+| `sweep_blocks` | 0 / 0 | 官方 0 分，两块粉色积木入盘，黄块留在唇口外，严格回零 | 969 / 1000 |
+| `hang_mugs` | 0 / 0 | 100 分 | 674 / 800 |
+| `hang_mugs` | 0 / 1 | 中止时 40 分 | 621 / 800 |
+| `sort_nesting_dolls_by_size` | 0 / 0、0 / 1 | 两个回合均记录成功 | 1034、881 / 1050 |
 
-经过 `stack_bowls_random`、`pack_objects_into_box`、`insert_tubes`、`hang_mugs` 多轮实测复盘，当前系统存在以下 **5 类核心瓶颈**，直接限制多 layout 泛化与高难度精密任务的成功率：
+早期 s0/l0 记录中，`align_blocks`、`classify_objects`、`play_Xylophone`、`stack_blocks` 和 `stack_bowls_random` 已通关。`make_toast` 的 s0/l3 历史记录为 504 步、中止时 50 分。装箱两次实测的回执和原线程访谈见 [layout 1](改进方案.md#装箱-layout-1-原线程访谈)、[layout 2](改进方案.md#装箱-layout-2-实测与原线程访谈) 和[同布局入口策略复跑](改进方案.md#装箱侧面与正面入口复跑)。扫块的交接、扫向和入盘验证见[原线程复盘](改进方案.md#扫块-layout-0-skill-验证)。
 
-### 1. 运动学可达性与连杆碰撞盲区
-- **垂直下抓（`down_quat`）工作空间受限**：ARX X5 从肩部 `(±0.30, -0.45)` 出发，保持末端垂直朝下时水平有效半径仅约 `0.50 m`；在 `stack_bowls_random (layout=1)` 等场景中，落在桌面后中区域的物体无法直达，需要自动切换为前倾（`tilt_quat`）或跨臂/桌面预拉近策略。
-- **仅校验末端（TCP）避障，缺少前臂/肘部连杆碰撞检查**：当前 3D 禁行区仅对夹爪中心做路径规划；在 `pack_objects_into_box` 等有高大障碍物（纸箱/杯架）的任务中，左臂伸向右侧区域时，即便末端高于障碍物，**肘部与前臂连杆仍可能扫翻箱子或撞歪架子**。
-- **大角度轴向转腕受 J6 限位与连续 IK 约束**：持物旋转 `> 120°` 时，单次 SLERP 容易触发 J6 限位或反向绕行耗费过多步数，需要更稳健的对称角选择或自动两段转腕。
+## 定位代码与复盘
 
-### 2. 低摩擦接触与无力控滑落问题
-- **开环位置控制 + 低摩擦刚体易滑脱**：仿真中陶瓷杯、塑料管、薄壁碗表面摩擦较低且无触觉/力矩反馈。虽然连续 S 曲线流式控制（`_stream_pose_path`）已基本消除移动抖动，但**抓取瞬间偏心、提拉微滑（约 `0.5~1.5 cm` 重力下沉）、以及长距离横向变向时的惯性**仍会导致薄壁/曲面物体滑落或姿态漂移。
-- **薄壁夹持后的状态判别脆弱**：碗沿、杯沿的夹爪闭合宽度仅 `0.015~0.04`，极易与“虚抓/仅夹到边缘”混淆，目前只能靠事后视觉核验发现，缺乏更早期的抓取稳固性判断。
+| 入口 | 适合查什么 |
+| --- | --- |
+| [agent/](robodojo_rua/agent/) | 会话启动、凭据配置、沙盒挂载、提示词和任务 Skill |
+| [robot_tools.py](robodojo_rua/agent/workspace_template/robot_tools.py) | 沙盒内 `import robot_tools as rt` 可用的运动、视觉和任务原语 |
+| [perception/](robodojo_rua/perception/) | 实例分割、深度后端、极线匹配与回合内的障碍快照与版本 |
+| [bridge/](robodojo_rua/bridge/) | 公开观测、RPC 与 ROS 2 接入、碰撞和预算执行守卫 |
+| [sim/](robodojo_rua/sim/) | RoboDojo 回合生命周期、相机帧、动作下发、录像与私有评测 |
+| [scripts/](scripts/) | 环境准备、录像编码、帧清理和已完成或中止回合的结果汇总 |
 
-### 3. 3D 视觉感知在细小/遮挡/斜视结构上的精度瓶颈
-- **单目深度抹平悬空细杆**：Depth Anything V2 在 `hang_mugs` 的细木挂杆、`insert_tubes` 的细架孔位上会把前景细结构与背景桌面平滑混合（深度偏差可达数厘米），必须依赖多视角三角化或立柱几何约束。
-- **斜视单视角对 `Z` / `Y` 耦合误差敏感**：头部相机俯角约 `30°`，在 `hang_mugs` 的穿孔对准中，高度差 `dz` 与前后差 `dy` 在图像 `v` 轴上高度耦合。哪怕定位仅偏 `1.5~2.0 cm`（且叠加提杯重力下沉），就会出现把手紧贴挂杆下沿滑过却未套住的情况，而 LLM 在单张斜视图下容易误判调整方向（如把偏低误判为偏高）。
-- **关键几何语义依赖手工测量/LLM 读图**：杯子把手朝向、穿孔中心、倾斜角等细粒度 3D 关键点尚未自动化提取，仍靠 LLM 读图点选像素再反投，一旦像素点选偏差几个像素就会放大为厘米级 3D 误差。
-
-### 4. 精密接触任务的闭环视觉伺服不足
-- 目前的 `slide_and_release`、`insert_vertical` 主要依赖**开环轨迹 + 一次暂停静态检查**，缺少“边接近边基于腕部相机实时追踪目标孔/杆尖残差”的**连续视觉伺服（IBVS/PBVS）**。
-- 在 `hang_mugs`（毫米级把手穿孔 + 30° 上翘挂杆）与 `insert_tubes`（窄口竖直插孔）中，仅靠开环起止点很难在所有随机 layout/物体尺寸下一次性严丝合缝。
-
-### 5. Agent 规划效率、步数/时长预算与工程稳定性
-- **目标排序与试错成本高**：在多物体任务（`hang_mugs`、`insert_tubes`、`pack_objects_into_box`）中，Agent 有时会先选需要大角度转腕或易干涉的难目标，耗尽 `300~500` 步或 `300s` 时长预算后才切到简单同侧目标，导致来不及收尾归位（`return_home` 未完成则直接影响终局计分）。
-- **长链路交互延迟**：每轮调用 LLM + 写脚本 + 多次视觉核验，在 `800~1300` 步上限任务上通常耗时 `10~17` 分钟；若超时截断在归位前，已完成的子目标也无法得分。
-- **多任务显存与环境依赖**：Isaac Sim RTX 渲染与感知模型（GroundingDINO + SAM 2.1 + DAv2，`bfloat16` 峰值约 `3.0 GB`）共卡易在显存紧张节点 OOM，需要显式通过 `--perception-gpu` 分卡运行。
-
----
-
-## 结果与复现
-
-每回合写入 `runs/<任务>.s<seed>_l<layout>.<模式>.<随机后缀>/`：
-- `final-state.json`：读取最终 `episode_success` 与 `score`；
-- `task-result.json`（codex）/ `policy-result.json`（direct）：记录步数、耗时和退出状态；
-- `bridge.jsonl`、`perception.log` 与 `*_continuous_3view.mp4` 三视角录像供评测后复盘。
-- 工具返回的 `ok` 仅表示机械动作完成，过程分和已执行动作数均不能代替终局判定。
-
-[任务清单](tasks.yaml) · [任务策略](robodojo_rua/agent/prompts.py) · [技能文档](robodojo_rua/agent/skills/) · [动作工具](robodojo_rua/agent/workspace_template/robot_tools.py) · [感知网关](robodojo_rua/perception/perception_gateway.py) · [改进想法](改进想法.md)
-
-`run-smoke.sh` 保留旧的联调和真值调试入口。单物体抓取记录可用 `scripts/verify_lift.py` 离线校验；这些调试结果单独统计。
+回合输出到本机 `runs/<任务>.s<seed>_l<layout>.codex.<后缀>/`。用 `python scripts/summarize_runs.py runs` 汇总已有记录。`task-result.json` 记录终局成功标记、分数和步数。`perception.log` 可核实实际深度路径。`bridge.jsonl`、`codex.events.jsonl`、`conversation.sqlite`、`workspace/` 与三视角录像用于对照模型决策和真实执行。缺终局回执的回合单独标记。默认在录像生成后清理中间帧，逐帧复盘时可在启动前传 `--keep-frames`。本机运行环境、认证和回合归档均由 Git 忽略。

@@ -70,7 +70,7 @@ def ensure_model(destination, model):
     destination.write_text(json.dumps(catalogue, ensure_ascii=False) + "\n")
 
 
-def write_profile(profile, catalogue, key, mount=None, *, model="deepseek-flash", base_url="https://api.deepseek.com/"):
+def write_profile(profile, catalogue, key, mount=None, *, model="deepseek-flash", base_url="https://api.deepseek.com/", effort="low"):
     profile.mkdir(mode=0o700, parents=True, exist_ok=True)
     profile.chmod(0o700)
     if catalogue.resolve() != (profile / "models.json").resolve():
@@ -79,7 +79,7 @@ def write_profile(profile, catalogue, key, mount=None, *, model="deepseek-flash"
     config = f'''model = {json.dumps(model)}
 model_provider = "deepseek"
 model_catalog_json = {json.dumps(catalogue_path)}
-model_reasoning_effort = "low"
+model_reasoning_effort = {json.dumps(effort)}
 web_search = "disabled"
 suppress_unstable_features_warning = true
 
@@ -88,6 +88,39 @@ name = "DeepSeek"
 base_url = {json.dumps(base_url)}
 wire_api = "responses"
 experimental_bearer_token = {json.dumps(key)}
+'''
+    path = profile / "config.toml"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(config)
+    path.chmod(0o600)
+
+
+def write_chatgpt_profile(profile, auth_source, *, model="gpt-6.2-sol", effort="medium"):
+    """Stage an isolated session profile using an existing ChatGPT Codex login (auth.json)."""
+    auth_src = Path(auth_source)
+    if auth_src.is_dir():
+        auth_file = auth_src / "auth.json"
+        models_cache = auth_src / "models_cache.json"
+    else:
+        auth_file = auth_src
+        models_cache = auth_src.parent / "models_cache.json"
+    if not auth_file.is_file():
+        raise FileNotFoundError(f"Codex auth.json not found at {auth_file}")
+
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    profile.chmod(0o700)
+    dst_auth = profile / "auth.json"
+    shutil.copyfile(auth_file, dst_auth)
+    dst_auth.chmod(0o600)
+    if models_cache.is_file():
+        shutil.copyfile(models_cache, profile / "models_cache.json")
+        (profile / "models_cache.json").chmod(0o600)
+
+    config = f'''model = {json.dumps(model)}
+model_reasoning_effort = {json.dumps(effort)}
+web_search = "disabled"
+suppress_unstable_features_warning = true
 '''
     path = profile / "config.toml"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

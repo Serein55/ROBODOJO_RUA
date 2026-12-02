@@ -1,6 +1,6 @@
 """Host-side, strictly non-privileged perception microservice over Unix domain socket.
 
-Loads GroundingDINO + SAM 2.1 + Depth Anything V2 Metric Indoor on the host GPU.
+Runs GroundingDINO, SAM 2.1 and the selected DA3 or DAv2 depth backend on the host.
 Security & sim-to-real invariants:
   - Consumes ONLY public RGB frames inside --frames-dir and public camera K/T + table_surface_z.
   - Never accesses sim.sock, simulator ground truth, object IDs, or live task scores.
@@ -35,6 +35,16 @@ from transformers import (
     Sam2Model,
     Sam2Processor,
 )
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from robodojo_rua.bridge.rpc import Client, encode, read_message
+from robodojo_rua.perception.da3_backend import DA3DepthBackend, DEFAULT_DA3_MODEL, da3_available
+from robodojo_rua.perception.epipolar_match import query_point_multiview
+from robodojo_rua.perception.scene_model import SceneModel
+from robodojo_rua.agent.workspace_template.view_geometry import triangulate_n_views
 
 MAX_MESSAGE = 4 * 1024 * 1024
 
@@ -84,57 +94,47 @@ def _backproject_depth(K: np.ndarray, T: np.ndarray, us: np.ndarray, vs: np.ndar
     return origin[None, :] + z_cam[:, None] * dirs
 
 
-def _project_world_to_uv(K: np.ndarray, T: np.ndarray, xyz: Sequence[float]) -> tuple[float, float]:
-    """Project a 3D world point onto USD camera image coordinates (u, v)."""
-    R = T[:3, :3]
-    origin = T[:3, 3]
-    p_cam = R.T @ (np.asarray(xyz, dtype=float) - origin)
-    z_fwd = -float(p_cam[2])
-    if z_fwd <= 1e-6:
-        return float("nan"), float("nan")
-    u = float(K[0, 0] * (p_cam[0] / z_fwd) + K[0, 2])
-    v = float(K[1, 2] - K[1, 1] * (p_cam[1] / z_fwd))
-    return u, v
-
-
-def _triangulate_two_views(
-    uv_a: list[float], K_a: np.ndarray, T_a: np.ndarray,
-    uv_b: list[float], K_b: np.ndarray, T_b: np.ndarray,
-) -> tuple[list[float], float, dict]:
-    """Linear least-squares midpoint of two calibrated 3D rays with reprojection error metrics."""
-    o1, d1_arr = _usd_rays(K_a, T_a, np.array([uv_a[0]], dtype=float), np.array([uv_a[1]], dtype=float))
-    o2, d2_arr = _usd_rays(K_b, T_b, np.array([uv_b[0]], dtype=float), np.array([uv_b[1]], dtype=float))
-    d1 = d1_arr[0] / np.linalg.norm(d1_arr[0])
-    d2 = d2_arr[0] / np.linalg.norm(d2_arr[0])
-    w0 = o1 - o2
-    a = float(np.dot(d1, d1))
-    b = float(np.dot(d1, d2))
-    c = float(np.dot(d2, d2))
-    d = float(np.dot(d1, w0))
-    e = float(np.dot(d2, w0))
-    denom = a * c - b * b
-    if abs(denom) < 1e-8:
-        raise ValueError("Camera rays are nearly parallel; move the arm for wider baseline.")
-    t1 = (b * e - c * d) / denom
-    t2 = (a * e - b * d) / denom
-    if t1 <= 0 or t2 <= 0:
-        raise ValueError("Triangulated intersection lies behind one of the cameras.")
-    p1 = o1 + t1 * d1
-    p2 = o2 + t2 * d2
-    mid = 0.5 * (p1 + p2)
-    residual = float(np.linalg.norm(p1 - p2))
-    ray_angle_deg = math.degrees(math.acos(float(np.clip(abs(b), 0.0, 1.0))))
-    ua_r, va_r = _project_world_to_uv(K_a, T_a, mid)
-    ub_r, vb_r = _project_world_to_uv(K_b, T_b, mid)
-    err_a = math.hypot(ua_r - float(uv_a[0]), va_r - float(uv_a[1])) if math.isfinite(ua_r) else 999.0
-    err_b = math.hypot(ub_r - float(uv_b[0]), vb_r - float(uv_b[1])) if math.isfinite(ub_r) else 999.0
-    metrics = {
-        "reproj_err_a_px": round(err_a, 2),
-        "reproj_err_b_px": round(err_b, 2),
-        "max_reproj_err_px": round(max(err_a, err_b), 2),
-        "ray_angle_deg": round(ray_angle_deg, 1),
-    }
-    return [float(mid[0]), float(mid[1]), float(mid[2])], residual, metrics
+def _container_walls(points, interior_xy, table_z, rim_z):
+    """Recover four oriented wall envelopes with separate heights from the existing RGB depth."""
+    finite = points[np.isfinite(points).all(axis=1)]
+    inside = interior_xy[np.isfinite(interior_xy).all(axis=1)]
+    if len(finite) < 40 or len(inside) < 20:
+        return []
+    lo, hi = np.percentile(inside, [2, 98], axis=0)
+    core = inside[np.all((inside >= lo) & (inside <= hi), axis=1)]
+    if len(core) < 12:
+        return []
+    _, _, angle = cv2.minAreaRect(core.astype(np.float32))
+    # The x-like tangent defines the edge whose outward normal faces the robot (-Y).
+    yaw = (float(angle) + 45) % 90 - 45
+    a = math.radians(yaw)
+    basis = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+    local = finite[:, :2] @ basis
+    outer_lo, outer_hi = np.percentile(local, [2, 98], axis=0)
+    if min(outer_hi - outer_lo) < .025:
+        return []
+    inner_lo, inner_hi = np.percentile(inside @ basis, [5, 95], axis=0)
+    inner_lo = np.maximum(inner_lo, outer_lo + .005)
+    inner_hi = np.minimum(inner_hi, outer_hi - .005)
+    if min(inner_hi - inner_lo) < .015:
+        return []
+    walls = []
+    for name, axis, lower in (("near", 1, True), ("far", 1, False), ("left", 0, True), ("right", 0, False)):
+        other = 1 - axis
+        lo, hi = outer_lo.copy(), outer_hi.copy()
+        if lower:
+            hi[axis] = inner_lo[axis]
+        else:
+            lo[axis] = inner_hi[axis]
+        # Use the central span for height so a tall neighboring flap does not inflate the front rim.
+        mid = .5 * (inner_lo[other] + inner_hi[other])
+        valid = ((local[:,axis] >= lo[axis]) & (local[:,axis] <= hi[axis]) &
+                 (np.abs(local[:,other]-mid) <= .4 * (inner_hi[other]-inner_lo[other])))
+        z = float(np.clip(np.percentile(finite[valid, 2], 95), table_z+.01, table_z+.30)) if valid.sum() >= 12 else rim_z
+        xy = basis @ ((lo + hi) * .5)
+        walls.append(dict(id="container/"+name, kind="box", center_xyz=[*xy.tolist(), (z+table_z)*.5],
+                          size_xyz=[*(hi-lo).tolist(), z-table_z], yaw_deg=yaw))
+    return walls
 
 
 class PerceptionEngine:
@@ -147,6 +147,9 @@ class PerceptionEngine:
         gd_model_id: str = DEFAULT_GD_MODEL,
         sam_model_id: str = DEFAULT_SAM_MODEL,
         depth_model_id: str = DEFAULT_DEPTH_MODEL,
+        depth_backend: str = "auto",
+        da3_model_id: str = DEFAULT_DA3_MODEL,
+        scene_sync=None,
     ):
         self.frames_dir = frames_dir.resolve()
         self.out_dir = out_dir.resolve()
@@ -154,8 +157,19 @@ class PerceptionEngine:
         self.out_prefix = out_prefix.rstrip("/")
         self.device = device if torch.cuda.is_available() else "cpu"
         self.lock = threading.Lock()
-        self._depth_cache: OrderedDict[tuple[str, int], np.ndarray] = OrderedDict()
+        self._depth_cache: OrderedDict[tuple, tuple[np.ndarray, dict]] = OrderedDict()
         self._overlay_counter = 0
+        self.scene = SceneModel(scene_sync)
+        self.depth_model_id = depth_model_id
+        self.da3_model_id = da3_model_id
+        self.depth_backend_req = str(depth_backend or "auto").lower()
+        if self.depth_backend_req == "da3" or (self.depth_backend_req == "auto" and da3_available(da3_model_id)):
+            self.depth_backend_name = "da3"
+            self.da3_backend: DA3DepthBackend | None = DA3DepthBackend(device=self.device, model_id=da3_model_id)
+        else:
+            self.depth_backend_name = "dav2"
+            self.da3_backend = None
+        self.depth_model = self.depth_proc = None
 
         def _load_hf(cls, model_id: str):
             try:
@@ -163,6 +177,7 @@ class PerceptionEngine:
             except Exception:
                 return cls.from_pretrained(model_id)
 
+        self._load_hf = _load_hf
         t0 = time.monotonic()
         print(f"[perception] Loading GroundingDINO ({gd_model_id}) on {self.device}...", flush=True)
         self.gd_proc = _load_hf(AutoProcessor, gd_model_id)
@@ -172,13 +187,13 @@ class PerceptionEngine:
         self.sam_proc = _load_hf(Sam2Processor, sam_model_id)
         self.sam_model = _load_hf(Sam2Model, sam_model_id).to(self.device).eval()
 
-        print(f"[perception] Loading Depth Anything V2 ({depth_model_id}) on {self.device}...", flush=True)
-        self.depth_proc = _load_hf(AutoImageProcessor, depth_model_id)
-        self.depth_model = _load_hf(AutoModelForDepthEstimation, depth_model_id).to(self.device).eval()
+        if self.depth_backend_req == "da3":
+            self.da3_backend.ensure_loaded()
 
         vram_mb = torch.cuda.memory_allocated() / 1e6 if self.device.startswith("cuda") else 0.0
         print(
-            f"[perception] Ready in {time.monotonic() - t0:.1f}s (device={self.device}, VRAM={vram_mb:.0f} MB)",
+            f"[perception] Ready in {time.monotonic() - t0:.1f}s "
+            f"(device={self.device}, depth_backend={self.depth_backend_name}, VRAM={vram_mb:.0f} MB)",
             flush=True,
         )
 
@@ -214,12 +229,37 @@ class PerceptionEngine:
         if self.device.startswith("cuda"):
             torch.cuda.empty_cache()
 
-    def _predict_raw_depth(self, frame_path: Path, img: Image.Image) -> np.ndarray:
-        stat = frame_path.stat()
-        key = (frame_path.name, stat.st_mtime_ns)
-        if key in self._depth_cache:
-            self._depth_cache.move_to_end(key)
-            return self._depth_cache[key]
+    def _resolve_aux_views(
+        self, aux_views_param: Sequence[dict] | None
+    ) -> list[tuple[str, Path, Image.Image, dict]]:
+        """Safely resolve auxiliary calibrated camera views within self.frames_dir."""
+        resolved: list[tuple[str, Path, Image.Image, dict]] = []
+        if not aux_views_param:
+            return resolved
+        for idx, item in enumerate(aux_views_param):
+            if not isinstance(item, dict) or not item.get("frame") or not item.get("camera"):
+                continue
+            cam = item["camera"]
+            if "intrinsic_matrix" not in cam or "extrinsic_matrix" not in cam:
+                continue
+            try:
+                p = self._resolve_frame(item["frame"])
+            except ValueError:
+                continue
+            im = Image.open(p).convert("RGB")
+            cam_copy = dict(cam)
+            if not cam_copy.get("shape"):
+                cam_copy["shape"] = [im.height, im.width, 3]
+            name = str(item.get("name") or f"aux{idx}")
+            resolved.append((name, p, im, cam_copy))
+        return resolved
+
+    def _predict_dav2_raw(self, img: Image.Image) -> np.ndarray:
+        if self.depth_model is None:
+            print(f"[perception] Loading depth hint ({self.depth_model_id}) on {self.device}...", flush=True)
+            proc = self._load_hf(AutoImageProcessor, self.depth_model_id)
+            model = self._load_hf(AutoModelForDepthEstimation, self.depth_model_id).to(self.device).eval()
+            self.depth_proc, self.depth_model = proc, model
         with torch.no_grad(), self._autocast():
             inputs = self.depth_proc(images=img, return_tensors="pt").to(self.device)
             outputs = self.depth_model(**inputs)
@@ -230,9 +270,55 @@ class PerceptionEngine:
                 align_corners=False,
             ).squeeze().float().cpu().numpy()
         self._free_cuda()
-        self._depth_cache[key] = pred
+        return pred
+
+    def _predict_depth_with_meta(
+        self,
+        frame_path: Path,
+        img: Image.Image,
+        primary_cam: dict | None = None,
+        aux_views: Sequence[tuple[str, Path, Image.Image, dict]] | None = None,
+    ) -> tuple[np.ndarray, dict]:
+        stat = frame_path.stat()
+        aux_sig = tuple((p.name, p.stat().st_mtime_ns) for _, p, _, _ in (aux_views or ()))
+        key = (self.depth_backend_name, frame_path.name, stat.st_mtime_ns, aux_sig)
+        if key in self._depth_cache:
+            self._depth_cache.move_to_end(key)
+            return self._depth_cache[key]
+
+        meta: dict = {"backend": "dav2", "mode": "dav2_1view", "num_views": 1}
+        pred: np.ndarray | None = None
+        if self.da3_backend is not None:
+            try:
+                pred, meta = self.da3_backend.predict_depth(
+                    img,
+                    primary_cam=primary_cam,
+                    aux_views=[(im, cm) for _, _, im, cm in (aux_views or ())],
+                )
+            except Exception as exc:
+                if self.depth_backend_req == "da3":
+                    raise
+                print(f"[perception] DA3 failed ({exc}); falling back to DAv2", flush=True)
+                self.da3_backend = None
+                self.depth_backend_name = "dav2"
+
+        if pred is None:
+            pred = self._predict_dav2_raw(img)
+            meta = {"backend": "dav2", "mode": "dav2_1view", "num_views": 1}
+
+        self._depth_cache[key] = (pred, meta)
         while len(self._depth_cache) > 6:
             self._depth_cache.popitem(last=False)
+        return pred, meta
+
+    def _predict_raw_depth(
+        self,
+        frame_path: Path,
+        img: Image.Image,
+        primary_cam: dict | None = None,
+        aux_views: Sequence[tuple[str, Path, Image.Image, dict]] | None = None,
+    ) -> np.ndarray:
+        pred, _ = self._predict_depth_with_meta(frame_path, img, primary_cam=primary_cam, aux_views=aux_views)
         return pred
 
     def _calibrate_depth_to_table(
@@ -326,6 +412,8 @@ class PerceptionEngine:
         K: np.ndarray,
         T: np.ndarray,
         table_z: float,
+        *,
+        clamp_spikes: bool = True,
     ) -> dict:
         ys, xs = np.nonzero(mask)
         area = int(len(xs))
@@ -364,12 +452,54 @@ class PerceptionEngine:
             top_z = float(np.median(pts_g[:, 2]))
             height_m = max(0.0, min(0.35, top_z - table_z))
 
+        # Zero-depth-drift tabletop plane ray-backprojection from bottom mask edge (P1-2)
+        v_bot_thr = float(np.percentile(ys, 90))
+        bot_idx = ys >= v_bot_thr
+        bot_xs = xs[bot_idx].astype(float)
+        bot_ys = ys[bot_idx].astype(float)
+        bot_u = float(np.median(bot_xs)) if len(bot_xs) >= 3 else cu
+        bot_v = float(np.percentile(ys, 96))
+        bot_pts, _ = _project_plane_batch(K, T, bot_xs, bot_ys, table_z)
+        valid_b = bot_pts[np.isfinite(bot_pts[:, 0])]
+        if len(valid_b) >= 3:
+            base_x, base_y = float(np.median(valid_b[:, 0])), float(np.median(valid_b[:, 1]))
+            ground_valid = True
+        else:
+            ground_pt, _ = _project_plane_batch(K, T, np.array([bot_u]), np.array([bot_v]), table_z)
+            ground_valid = bool(np.isfinite(ground_pt[0, 0]))
+            base_x = float(ground_pt[0, 0]) if ground_valid else 0.0
+            base_y = float(ground_pt[0, 1]) if ground_valid else 0.0
+
+        # Zero-cost geometric upper-bound sanity clamp: kills DAv2 edge-foreground spikes
+        # (e.g. +85 mm overshoot on edge dolls) while keeping DAv2's ~10 mm accuracy elsewhere.
+        height_clamped = False
+        if clamp_spikes and ground_valid:
+            v_top = float(np.percentile(ys, 2))
+            top_idx = ys <= float(np.percentile(ys, 10))
+            u_top = float(np.median(xs[top_idx])) if int(np.sum(top_idx)) >= 3 else cu
+            o_t, d_t_arr = _usd_rays(K, T, np.array([u_top]), np.array([v_top]))
+            d_t = d_t_arr[0]
+            denom_xy = float(d_t[0] * d_t[0] + d_t[1] * d_t[1])
+            if denom_xy > 1e-8:
+                t_vert = float(((base_x - o_t[0]) * d_t[0] + (base_y - o_t[1]) * d_t[1]) / denom_xy)
+                if t_vert > 0:
+                    geom_h_upper = float(o_t[2] + t_vert * d_t[2]) - table_z
+                    if 0.015 <= geom_h_upper <= 0.35 and height_m > geom_h_upper + 0.020:
+                        height_m = geom_h_upper
+                        top_z = table_z + height_m
+                        height_clamped = True
+
         # Project centroid pixel onto top_z and mid_z for clean ray-consistent XY
         mid_z = table_z + 0.5 * height_m
         top_pt, _ = _project_plane_batch(K, T, np.array([cu]), np.array([cv]), max(table_z, top_z))
         mid_pt, _ = _project_plane_batch(K, T, np.array([cu]), np.array([cv]), max(table_z, mid_z))
         # Also compute 3D point cloud median XY
         med_xy = np.median(pts_g[:, :2], axis=0)
+        ground_xyz = (
+            [round(base_x, 4), round(base_y, 4), round(float(table_z), 4)]
+            if ground_valid
+            else [round(float(mid_pt[0, 0]), 4), round(float(mid_pt[0, 1]), 4), round(float(table_z), 4)]
+        )
 
         # World XY footprint & principal axis via 2D PCA on points projected at mid_z
         if len(xs) > 2500:
@@ -399,18 +529,6 @@ class PerceptionEngine:
             long_yaw = 0.0
             grasp_yaw = 90.0
 
-        # Zero-depth-drift tabletop plane ray-backprojection from bottom mask edge (P1-2)
-        v_bot_thr = float(np.percentile(ys, 90))
-        bot_idx = ys >= v_bot_thr
-        bot_u = float(np.median(xs[bot_idx])) if int(np.sum(bot_idx)) >= 3 else cu
-        bot_v = float(np.percentile(ys, 96))
-        ground_pt, _ = _project_plane_batch(K, T, np.array([bot_u]), np.array([bot_v]), table_z)
-        ground_xyz = (
-            [round(float(ground_pt[0, 0]), 4), round(float(ground_pt[0, 1]), 4), round(float(table_z), 4)]
-            if np.isfinite(ground_pt[0, 0])
-            else [round(float(mid_pt[0, 0]), 4), round(float(mid_pt[0, 1]), 4), round(float(table_z), 4)]
-        )
-
         rec_jaw_z = max(table_z + 0.015, min(top_z - 0.006, table_z + max(0.015, 0.55 * height_m)))
         return {
             "centroid_uv": [round(cu, 1), round(cv, 1)],
@@ -419,7 +537,112 @@ class PerceptionEngine:
             "top_xyz": [round(float(top_pt[0, 0]), 4), round(float(top_pt[0, 1]), 4), round(float(top_z), 4)],
             "center_xyz": [round(float(mid_pt[0, 0]), 4), round(float(mid_pt[0, 1]), 4), round(float(mid_z), 4)],
             "ground_contact_xyz": ground_xyz,
+            "bbox_world": {
+                "min_xyz": np.percentile(pts_g, 5, axis=0).round(4).tolist(),
+                "max_xyz": [
+                    round(float(np.percentile(pts_g[:, 0], 95)), 4),
+                    round(float(np.percentile(pts_g[:, 1], 95)), 4),
+                    round(float(min(float(np.percentile(pts_g[:, 2], 95)), top_z)), 4) if height_clamped else round(float(np.percentile(pts_g[:, 2], 95)), 4),
+                ],
+            },
             "depth_median_xy": [round(float(med_xy[0]), 4), round(float(med_xy[1]), 4)],
+            "height_m": round(height_m, 4),
+            "height_clamped": height_clamped,
+            "size_xy_m": [round(short_len, 4), round(long_len, 4)],
+            "long_axis_yaw_deg": round(long_yaw, 1),
+            "grasp_yaw_deg": round(grasp_yaw, 1),
+            "recommended_jaw_z": round(rec_jaw_z, 4),
+        }
+
+    def _measure_mask_table_geometry(
+        self,
+        mask: np.ndarray,
+        K: np.ndarray,
+        T: np.ndarray,
+        table_z: float,
+    ) -> dict:
+        """Pure calibrated ray geometry (zero DAv2): tabletop base contact + vertical-line top height."""
+        ys, xs = np.nonzero(mask)
+        area = int(len(xs))
+        if area < 12:
+            return {"area_px": area}
+        cu, cv = float(np.mean(xs)), float(np.mean(ys))
+
+        # 1) Ground-contact base from bottom mask band intersected with z = table_z
+        v_bot_thr = float(np.percentile(ys, 90))
+        bot_idx = ys >= v_bot_thr
+        bot_xs = xs[bot_idx].astype(float)
+        bot_ys = ys[bot_idx].astype(float)
+        bot_pts, _ = _project_plane_batch(K, T, bot_xs, bot_ys, table_z)
+        valid_b = bot_pts[np.isfinite(bot_pts[:, 0])]
+        bot_u = float(np.median(bot_xs)) if len(bot_xs) >= 3 else cu
+        bot_v = float(np.percentile(ys, 96))
+        if len(valid_b) >= 3:
+            base_x = float(np.median(valid_b[:, 0]))
+            base_y = float(np.median(valid_b[:, 1]))
+        else:
+            gp, _ = _project_plane_batch(K, T, np.array([bot_u]), np.array([bot_v]), table_z)
+            if not np.isfinite(gp[0, 0]):
+                return {"centroid_uv": [round(cu, 1), round(cv, 1)], "area_px": area}
+            base_x, base_y = float(gp[0, 0]), float(gp[0, 1])
+
+        # 2) Top edge ray -> closest point on vertical line (base_x, base_y, z)
+        v_top = float(np.percentile(ys, 2))
+        top_idx = ys <= float(np.percentile(ys, 10))
+        u_top = float(np.median(xs[top_idx])) if int(np.sum(top_idx)) >= 3 else cu
+        o_t, d_t_arr = _usd_rays(K, T, np.array([u_top]), np.array([v_top]))
+        d_t = d_t_arr[0]
+        denom_xy = float(d_t[0] * d_t[0] + d_t[1] * d_t[1])
+        if denom_xy > 1e-8:
+            t_vert = float(((base_x - o_t[0]) * d_t[0] + (base_y - o_t[1]) * d_t[1]) / denom_xy)
+            top_z = float(o_t[2] + t_vert * d_t[2]) if t_vert > 0 else table_z
+        else:
+            top_z = table_z
+        height_m = max(0.0, min(0.35, top_z - table_z))
+        top_z = table_z + height_m
+        mid_z = table_z + 0.5 * height_m
+
+        # 3) Footprint & principal axis at mid_z
+        if len(xs) > 2500:
+            idx2 = np.linspace(0, len(xs) - 1, 2500, dtype=int)
+            xs_p, ys_p = xs[idx2].astype(float), ys[idx2].astype(float)
+        else:
+            xs_p, ys_p = xs.astype(float), ys.astype(float)
+        xy_plane, _ = _project_plane_batch(K, T, xs_p, ys_p, max(table_z, mid_z))
+        xy_valid = xy_plane[np.isfinite(xy_plane[:, 0]), :2]
+        if len(xy_valid) >= 10:
+            mean_xy = np.mean(xy_valid, axis=0)
+            centered = xy_valid - mean_xy
+            cov = np.cov(centered.T)
+            evals, evecs = np.linalg.eigh(cov)
+            order = np.argsort(evals)[::-1]
+            long_vec, short_vec = evecs[:, order[0]], evecs[:, order[1]]
+            proj_long, proj_short = centered @ long_vec, centered @ short_vec
+            long_len = float(np.percentile(proj_long, 97) - np.percentile(proj_long, 3))
+            short_len = float(np.percentile(proj_short, 97) - np.percentile(proj_short, 3))
+            long_yaw = _normalize_yaw_180(math.degrees(math.atan2(float(long_vec[1]), float(long_vec[0]))))
+            grasp_yaw = _normalize_yaw_180(long_yaw + 90.0)
+            min_xy = np.percentile(xy_valid, 5, axis=0)
+            max_xy = np.percentile(xy_valid, 95, axis=0)
+        else:
+            long_len = short_len = 0.04
+            long_yaw, grasp_yaw = 0.0, 90.0
+            min_xy = np.array([base_x - 0.02, base_y - 0.02])
+            max_xy = np.array([base_x + 0.02, base_y + 0.02])
+
+        # Center XY on ground-contact base (avoids perspective shift on upright objects)
+        rec_jaw_z = max(table_z + 0.015, min(top_z - 0.006, table_z + max(0.015, 0.55 * height_m)))
+        return {
+            "centroid_uv": [round(cu, 1), round(cv, 1)],
+            "bottom_uv": [round(bot_u, 1), round(bot_v, 1)],
+            "area_px": area,
+            "top_xyz": [round(base_x, 4), round(base_y, 4), round(top_z, 4)],
+            "center_xyz": [round(base_x, 4), round(base_y, 4), round(mid_z, 4)],
+            "ground_contact_xyz": [round(base_x, 4), round(base_y, 4), round(float(table_z), 4)],
+            "bbox_world": {
+                "min_xyz": [round(float(min_xy[0]), 4), round(float(min_xy[1]), 4), round(float(table_z), 4)],
+                "max_xyz": [round(float(max_xy[0]), 4), round(float(max_xy[1]), 4), round(float(top_z), 4)],
+            },
             "height_m": round(height_m, 4),
             "size_xy_m": [round(short_len, 4), round(long_len, 4)],
             "long_axis_yaw_deg": round(long_yaw, 1),
@@ -477,6 +700,7 @@ class PerceptionEngine:
         table_z = float(cam.get("table_surface_z", 0.765)) if cam else 0.765
 
         img = Image.open(frame_path).convert("RGB")
+        resolved_aux = self._resolve_aux_views(params.get("aux_views"))
         with self.lock, torch.no_grad(), self._autocast():
             inputs = self.gd_proc(images=img, text=text_prompt, return_tensors="pt").to(self.device)
             outputs = self.gd_model(**inputs)
@@ -529,17 +753,27 @@ class PerceptionEngine:
                         m = m[0]
                     masks.append(m > 0.0)
 
-            raw_depth = self._predict_raw_depth(frame_path, img)
+            if masks and K is not None and T is not None and params.get("depth_hint", True):
+                raw_depth, raw_meta = self._predict_depth_with_meta(
+                    frame_path, img, primary_cam=cam, aux_views=resolved_aux,
+                )
+            else:
+                raw_depth, raw_meta = None, {}
 
         fg_union = np.zeros((img.height, img.width), dtype=bool)
         for m in masks:
             fg_union |= m
-        if K is not None and T is not None:
+        if raw_depth is not None:
             cal_depth, depth_info = self._calibrate_depth_to_table(raw_depth, K, T, table_z, fg_union)
+            depth_info.update(raw_meta)
+            depth_info["role"] = "multiview_depth" if raw_meta.get("num_views", 1) > 1 else "monocular_hint"
+        elif K is not None and T is not None:
+            cal_depth, depth_info = None, {"method": "table_ray_geometry", "role": "calibrated_ray"}
         else:
-            cal_depth, depth_info = raw_depth, {"method": "no_camera"}
+            cal_depth, depth_info = None, {"method": "rgb_only"}
 
         objects = []
+        depth_src = raw_meta.get("mode", "monocular_hint")
         for idx, (det_i, m) in enumerate(zip(keep_candidates, masks)):
             x0, y0, x1, y1 = [round(float(v), 1) for v in boxes_t[det_i]]
             obj = {
@@ -548,8 +782,14 @@ class PerceptionEngine:
                 "score": round(float(scores_t[det_i]), 3),
                 "bbox_xyxy": [x0, y0, x1, y1],
             }
-            if K is not None and T is not None:
-                obj.update(self._measure_mask_3d(m, cal_depth, K, T, table_z))
+            if cal_depth is not None:
+                obj.update(self._measure_mask_3d(
+                    m, cal_depth, K, T, table_z, clamp_spikes=bool(params.get("clamp_spikes", True)),
+                ))
+                obj["geometry_source"] = f"{depth_src}_clamped" if obj.get("height_clamped") else depth_src
+            elif K is not None and T is not None:
+                obj.update(self._measure_mask_table_geometry(m, K, T, table_z))
+                obj["geometry_source"] = "table_ray_geometry"
             else:
                 ys, xs = np.nonzero(m)
                 if len(xs) > 0:
@@ -565,9 +805,12 @@ class PerceptionEngine:
         for new_id, obj in enumerate(objects, start=1):
             obj["id"] = new_id
 
+        observation_id = params.get("observation_id")
+        version = self.scene.associate(objects, observation_id, obstacles=params.get("as_obstacles", False)) if observation_id is not None else self.scene.command("scene", {})["scene_version"]
         overlay_path = self._draw_segment_overlay(img, objects, masks, params.get("save_overlay"))
         return {
             "frame": frame_path.name,
+            "scene_version": version,
             "count": len(objects),
             "depth_calibration": depth_info,
             "overlay_path": overlay_path,
@@ -585,6 +828,7 @@ class PerceptionEngine:
         table_z = float(cam.get("table_surface_z", 0.765)) if cam else 0.765
 
         img = Image.open(frame_path).convert("RGB")
+        resolved_aux = self._resolve_aux_views(params.get("aux_views"))
         masks: list[np.ndarray] = []
         with self.lock, torch.no_grad(), self._autocast():
             for pt in points_uv:
@@ -611,34 +855,49 @@ class PerceptionEngine:
                 if best is None:
                     best = (raw_masks[0, 0] > 0.0) if raw_masks.ndim == 4 else (raw_masks[0] > 0.0)
                 masks.append(best)
-            raw_depth = self._predict_raw_depth(frame_path, img)
+            use_depth = bool(params.get("depth_hint", True))
+            if use_depth and K is not None and T is not None:
+                raw_depth, raw_meta = self._predict_depth_with_meta(
+                    frame_path, img, primary_cam=cam, aux_views=resolved_aux,
+                )
+            else:
+                raw_depth, raw_meta = None, {}
 
         fg_union = np.zeros((img.height, img.width), dtype=bool)
         for m in masks:
             fg_union |= m
-        if K is not None and T is not None:
+        if raw_depth is not None and K is not None and T is not None:
             cal_depth, depth_info = self._calibrate_depth_to_table(raw_depth, K, T, table_z, fg_union)
+            depth_info.update(raw_meta)
         else:
-            cal_depth, depth_info = raw_depth, {"method": "no_camera"}
+            cal_depth, depth_info = None, {"method": "rgb_only"}
 
         objects = []
         for idx, (pt, m) in enumerate(zip(points_uv, masks), start=1):
             ys, xs = np.nonzero(m)
             if len(xs) == 0:
                 bbox = [float(pt[0]), float(pt[1]), float(pt[0]), float(pt[1])]
+                centroid = [round(float(pt[0]), 1), round(float(pt[1]), 1)]
             else:
                 bbox = [float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())]
+                centroid = [round(float(np.mean(xs)), 1), round(float(np.mean(ys)), 1)]
             obj = {
                 "id": idx,
                 "label": f"pt{idx}",
                 "prompt_uv": [round(float(pt[0]), 1), round(float(pt[1]), 1)],
                 "bbox_xyxy": [round(v, 1) for v in bbox],
+                "centroid_uv": centroid,
+                "area_px": int(len(xs)),
             }
-            if K is not None and T is not None:
+            if cal_depth is not None and K is not None and T is not None:
                 obj.update(self._measure_mask_3d(m, cal_depth, K, T, table_z))
             objects.append(obj)
 
-        overlay_path = self._draw_segment_overlay(img, objects, masks, params.get("save_overlay"))
+        overlay_path = (
+            self._draw_segment_overlay(img, objects, masks, params.get("save_overlay"))
+            if params.get("save_overlay") is not False
+            else None
+        )
         return {
             "frame": frame_path.name,
             "count": len(objects),
@@ -658,9 +917,13 @@ class PerceptionEngine:
         table_z = float(cam.get("table_surface_z", 0.765))
 
         img = Image.open(frame_path).convert("RGB")
+        resolved_aux = self._resolve_aux_views(params.get("aux_views"))
         with self.lock:
-            raw_depth = self._predict_raw_depth(frame_path, img)
+            raw_depth, raw_meta = self._predict_depth_with_meta(
+                frame_path, img, primary_cam=cam, aux_views=resolved_aux,
+            )
         cal_depth, depth_info = self._calibrate_depth_to_table(raw_depth, K, T, table_z, None)
+        depth_info.update(raw_meta)
 
         results = []
         for pt in points_uv:
@@ -675,24 +938,156 @@ class PerceptionEngine:
                 "z_cam_m": round(z_cam, 4),
                 "xyz": [round(float(xyz[0]), 4), round(float(xyz[1]), 4), round(float(xyz[2]), 4)],
                 "height_above_table_m": round(max(0.0, float(xyz[2]) - table_z), 4),
+                "source": raw_meta.get("mode", "depth"),
             })
         return {"frame": frame_path.name, "depth_calibration": depth_info, "points": results}
+
+    def handle_query_points(self, params: dict) -> dict:
+        """SOLVE-style sparse 3D pixel query: epipolar homography triangulation + DA3/DAv2 fallback."""
+        frame_path = self._resolve_frame(params["frame"])
+        points_uv = params.get("points_uv")
+        cam = params.get("camera")
+        if not points_uv or not cam or "intrinsic_matrix" not in cam or "extrinsic_matrix" not in cam:
+            raise ValueError("query_points requires 'points_uv' and camera intrinsic_matrix + extrinsic_matrix")
+        K = np.asarray(cam["intrinsic_matrix"], dtype=float)
+        T = np.asarray(cam["extrinsic_matrix"], dtype=float)
+        table_z = float(cam.get("table_surface_z", 0.765))
+
+        img = Image.open(frame_path).convert("RGB")
+        img_np = np.asarray(img, dtype=np.uint8)
+        cam_full = dict(cam)
+        if not cam_full.get("shape"):
+            cam_full["shape"] = [img.height, img.width, 3]
+
+        resolved_aux = self._resolve_aux_views(params.get("aux_views"))
+        other_views = [
+            (name, np.asarray(im, dtype=np.uint8), cm)
+            for name, _, im, cm in resolved_aux
+        ]
+
+        epipolar_kwargs = {"patch_radius": 5}
+        for k in ("patch_radius", "min_patch_std", "min_zncc", "min_margin", "max_reproj_px", "min_angle_deg"):
+            if k in params and params[k] is not None:
+                epipolar_kwargs[k] = params[k]
+
+        cal_depth = None
+        depth_info: dict = {}
+        raw_meta: dict = {}
+
+        def _ensure_fallback_depth():
+            nonlocal cal_depth, depth_info, raw_meta
+            if cal_depth is not None:
+                return
+            with self.lock:
+                raw_d, raw_meta = self._predict_depth_with_meta(
+                    frame_path, img, primary_cam=cam_full, aux_views=resolved_aux,
+                )
+            cal_depth, depth_info = self._calibrate_depth_to_table(raw_d, K, T, table_z, None)
+            depth_info.update(raw_meta)
+
+        # Pre-load cached DA3 3-view depth when available to guard against thin-object background locks
+        use_da3_bg_guard = getattr(self, "da3_backend", None) is not None and bool(resolved_aux)
+
+        results = []
+        n_tri = 0
+        for pt in points_uv:
+            u, v = float(pt[0]), float(pt[1])
+            tri = (
+                query_point_multiview(img_np, cam_full, u, v, other_views, table_z, **epipolar_kwargs)
+                if other_views
+                else {"ok": False, "reasons": {"aux": "no_aux_views"}}
+            )
+            bg_locked_mm = None
+            if tri.get("ok") and tri.get("xyz") is not None and use_da3_bg_guard:
+                _ensure_fallback_depth()
+                ui = int(np.clip(round(u), 0, img.width - 1))
+                vi = int(np.clip(round(v), 0, img.height - 1))
+                d_patch = cal_depth[max(0, vi - 1):min(img.height, vi + 2), max(0, ui - 1):min(img.width, ui + 2)]
+                z_da3_cam = float(np.median(d_patch))
+                p_cam_tri = T[:3, :3].T @ (np.asarray(tri["xyz"], dtype=float) - T[:3, 3])
+                z_tri_cam = -float(p_cam_tri[2])
+                # If triangulated point lies >35 mm FARTHER from camera than DA3 3-view depth,
+                # epipolar patch likely locked onto background table/wall behind a thin twig/rim.
+                if (z_tri_cam - z_da3_cam) > 0.035:
+                    bg_locked_mm = round((z_tri_cam - z_da3_cam) * 1000.0, 1)
+                    tri = {
+                        "ok": False,
+                        "reasons": {"bg_lock_vs_da3_mm": bg_locked_mm},
+                    }
+            if tri.get("ok") and tri.get("xyz") is not None:
+                xyz = [round(float(x), 4) for x in tri["xyz"]]
+                n_tri += 1
+                results.append({
+                    "uv": [round(u, 1), round(v, 1)],
+                    "xyz": xyz,
+                    "height_above_table_m": round(max(0.0, xyz[2] - table_z), 4),
+                    "source": tri["source"],
+                    "views": tri.get("views", []),
+                    "zncc": tri.get("zncc"),
+                    "margin": tri.get("margin"),
+                    "ray_angle_deg": tri.get("ray_angle_deg"),
+                    "max_reproj_err_px": tri.get("max_reproj_err_px"),
+                })
+            else:
+                _ensure_fallback_depth()
+                ui = int(np.clip(round(u), 0, img.width - 1))
+                vi = int(np.clip(round(v), 0, img.height - 1))
+                patch = cal_depth[max(0, vi - 2):min(img.height, vi + 3), max(0, ui - 2):min(img.width, ui + 3)]
+                z_cam = float(np.median(patch))
+                xyz_arr = _backproject_depth(K, T, np.array([u]), np.array([v]), np.array([z_cam]))[0]
+                xyz = [round(float(x), 4) for x in xyz_arr]
+                fb_src = f"{raw_meta.get('mode', self.depth_backend_name)}_fallback"
+                results.append({
+                    "uv": [round(u, 1), round(v, 1)],
+                    "xyz": xyz,
+                    "z_cam_m": round(z_cam, 4),
+                    "height_above_table_m": round(max(0.0, xyz[2] - table_z), 4),
+                    "source": fb_src,
+                    "epipolar_reject": tri.get("reasons", {}),
+                })
+
+        overlay_path = None
+        if params.get("save_overlay"):
+            canvas = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+            for idx, r in enumerate(results, 1):
+                u, v = int(round(r["uv"][0])), int(round(r["uv"][1]))
+                is_tri = str(r["source"]).startswith("triangulated")
+                col = (0, 255, 100) if is_tri else (0, 200, 255)
+                cv2.drawMarker(canvas, (u, v), col, cv2.MARKER_CROSS, 14, 2)
+                tag = f"#{idx} {'TRI' if is_tri else 'DEP'} z={r['xyz'][2]*100:.1f}"
+                cv2.putText(canvas, tag, (u + 6, max(12, v - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
+            host_out, overlay_path = self._next_overlay_path(params.get("save_overlay"), "qpts")
+            cv2.imwrite(str(host_out), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+
+        return {
+            "frame": frame_path.name,
+            "count": len(results),
+            "triangulated_count": n_tri,
+            "fallback_count": len(results) - n_tri,
+            "depth_calibration": depth_info or None,
+            "overlay_path": overlay_path,
+            "points": results,
+        }
 
     def handle_triangulate(self, params: dict) -> dict:
         a = params["obs_a"]
         b = params["obs_b"]
         max_reproj_px = float(params.get("max_reproj_px", 8.0))
-        xyz, residual, metrics = _triangulate_two_views(
-            a["uv"], np.asarray(a["intrinsic_matrix"], dtype=float), np.asarray(a["extrinsic_matrix"], dtype=float),
-            b["uv"], np.asarray(b["intrinsic_matrix"], dtype=float), np.asarray(b["extrinsic_matrix"], dtype=float),
-        )
-        gated_ok = (metrics["max_reproj_err_px"] <= max_reproj_px) and (metrics["ray_angle_deg"] >= 5.0)
+        res = triangulate_n_views([a, b], max_reproj_px=max_reproj_px, min_angle_deg=5.0)
+        if res["xyz"] is None:
+            raise ValueError("Camera rays are nearly parallel or point lies behind camera.")
+        errs = res["reproj_err_px"]
+        ray_dists = res["ray_distance_mm"]
+        residual_m = round(sum(ray_dists) / 1000.0, 4)
         return {
-            "xyz": [round(v, 4) for v in xyz],
-            "residual_m": round(residual, 4),
-            "gated_ok": bool(gated_ok),
+            "xyz": [round(float(v), 4) for v in res["xyz"]],
+            "residual_m": residual_m,
+            "gated_ok": bool(res["gated_ok"]),
             "max_reproj_px_limit": max_reproj_px,
-            **metrics,
+            "reproj_err_a_px": round(float(errs[0]), 2) if errs[0] is not None else 999.0,
+            "reproj_err_b_px": round(float(errs[1]), 2) if errs[1] is not None else 999.0,
+            "max_reproj_err_px": round(float(res["max_reproj_err_px"]), 2) if res["max_reproj_err_px"] is not None else 999.0,
+            "ray_angle_deg": round(float(res["ray_angle_deg"]), 1),
         }
 
     def handle_visual_diff(self, params: dict) -> dict:
@@ -805,6 +1200,7 @@ class PerceptionEngine:
         x0, y0, x1, y1 = best_obj["bbox_xyxy"]
 
         # Re-run SAM2 on the single container box to get its exact mask + calibrated depth
+        resolved_aux = self._resolve_aux_views(params.get("aux_views"))
         with self.lock, torch.no_grad():
             s_in = self.sam_proc(images=img, input_boxes=[[[x0, y0, x1, y1]]], return_tensors="pt").to(self.device)
             s_out = self.sam_model(**s_in, multimask_output=False)
@@ -812,9 +1208,12 @@ class PerceptionEngine:
             while raw_m.ndim > 2:
                 raw_m = raw_m[0]
             mask = raw_m > 0.0
-            raw_depth = self._predict_raw_depth(frame_path, img)
+            raw_depth, raw_meta = self._predict_depth_with_meta(
+                frame_path, img, primary_cam=cam, aux_views=resolved_aux,
+            )
 
         cal_depth, depth_info = self._calibrate_depth_to_table(raw_depth, K, T, table_z, mask)
+        depth_info.update(raw_meta)
         ys, xs = np.nonzero(mask)
         if len(xs) < 40:
             raise ValueError("Container mask too small to measure interior")
@@ -906,6 +1305,7 @@ class PerceptionEngine:
             "query": query,
             "depth_calibration": depth_info,
             "overlay_path": sandbox_path,
+            "entry_walls": _container_walls(pts_all, inner_xy, table_z, rim_z),
             "outer_xy_bounds": [round(outer_x_min, 4), round(outer_y_min, 4), round(outer_x_max, 4), round(outer_y_max, 4)],
             "interior_xy_bounds": [round(ix_min, 4), round(iy_min, 4), round(ix_max, 4), round(iy_max, 4)],
             "safe_drop_bounds": [round(sx_min, 4), round(sy_min, 4), round(sx_max, 4), round(sy_max, 4)],
@@ -1101,6 +1501,7 @@ class PerceptionEngine:
 
         img = Image.open(frame_path).convert("RGB")
         w, h = img.size
+        resolved_aux = self._resolve_aux_views(params.get("aux_views"))
         text_prompt = " ".join(q.strip().rstrip(".") + "." for q in queries if q.strip())
         with self.lock, torch.inference_mode():
             with self._autocast():
@@ -1141,74 +1542,82 @@ class PerceptionEngine:
             post_masks = self.sam_proc.post_process_masks(
                 sam_out.pred_masks.float().cpu(), sam_in["original_sizes"]
             )[0]
+            raw_depth, raw_meta = self._predict_depth_with_meta(
+                frame_path, img, primary_cam=cam, aux_views=resolved_aux,
+            )
             self._free_cuda()
 
-        origin = T[:3, 3]
-        R = T[:3, :3]
-        items: list[dict] = []
-        masks_out: list[np.ndarray] = []
-        for idx, (box, score, label) in enumerate(zip(boxes, scores, labels)):
+        masks_list: list[np.ndarray] = []
+        fg_union = np.zeros((h, w), dtype=bool)
+        for idx in range(len(boxes)):
             raw_m = post_masks[idx]
             while raw_m.ndim > 2:
                 raw_m = raw_m[0]
-            mask = (raw_m.numpy() > 0.0) if hasattr(raw_m, "numpy") else (np.asarray(raw_m) > 0.0)
+            m = (raw_m.numpy() > 0.0) if hasattr(raw_m, "numpy") else (np.asarray(raw_m) > 0.0)
+            masks_list.append(m)
+            fg_union |= m
+        cal_depth, depth_info = self._calibrate_depth_to_table(raw_depth, K, T, table_z, fg_union)
+        depth_info.update(raw_meta)
+
+        origin = T[:3, 3]
+        R = T[:3, :3]
+        img_area = float(w * h)
+        items: list[dict] = []
+        filtered_out: list[dict] = []
+        for idx, (box, score, label, mask) in enumerate(zip(boxes, scores, labels, masks_list)):
+            x1_f, y1_f, x2_f, y2_f = [float(v) for v in box]
+            box_area = max(0.0, x2_f - x1_f) * max(0.0, y2_f - y1_f)
+            touches_bottom = y2_f >= (h - 5.0)
+            edge_clipped = bool(x1_f <= 3.0 or y1_f <= 3.0 or x2_f >= (w - 4.0) or touches_bottom)
+            # Filter out obvious foreground robot-arm/base false positives entering from the bottom border
+            if box_area > 0.40 * img_area or (
+                touches_bottom and ((float(score) < 0.35) or ((y2_f - y1_f) > 0.35 * h))
+            ):
+                filtered_out.append({
+                    "label": label,
+                    "score": round(float(score), 3),
+                    "bbox_xyxy": [round(float(v), 1) for v in box],
+                    "reason": "bottom_edge_artifact" if touches_bottom else "oversized_box",
+                })
+                continue
             ys, xs = np.nonzero(mask)
             if len(xs) < 20:
                 continue
-            masks_out.append(mask)
 
-            # Bottom contact edge -> intersect with z = table_z
-            v_bot_p90 = float(np.percentile(ys, 90))
-            bot_sel = ys >= v_bot_p90
-            bot_xs = xs[bot_sel].astype(float)
-            bot_ys = ys[bot_sel].astype(float)
-            bot_pts, _ = _project_plane_batch(K, T, bot_xs, bot_ys, table_z)
-            valid_b = bot_pts[np.isfinite(bot_pts[:, 0])]
-            if len(valid_b) < 3:
+            meas = self._measure_mask_3d(mask, cal_depth, K, T, table_z, clamp_spikes=True)
+            if not meas or "center_xyz" not in meas:
                 continue
-            base_x = float(np.median(valid_b[:, 0]))
-            base_y = float(np.median(valid_b[:, 1]))
+            gc = meas.get("ground_contact_xyz") or meas["center_xyz"]
+            base_x, base_y = float(gc[0]), float(gc[1])
+            cx_w, cy_w = float(meas["center_xyz"][0]), float(meas["center_xyz"][1])
+            phys_height_m = float(meas["height_m"])
 
-            # Horizontal diameter at base_xyz distance using left/right edges at mid-lower band (p50..p85 rows)
+            # Horizontal diameter at object center distance using left/right edges at mid-lower band
             mid_sel = (ys >= np.percentile(ys, 45)) & (ys <= np.percentile(ys, 85))
             if int(np.sum(mid_sel)) >= 8:
                 u_left = float(np.percentile(xs[mid_sel], 3))
                 u_right = float(np.percentile(xs[mid_sel], 97))
-                v_mid = float(np.median(ys[mid_sel]))
-                o_l, d_l = _usd_rays(K, T, np.array([u_left, u_right]), np.array([v_mid, v_mid]))
-                # Distance along camera forward axis to base_xyz
-                p_cam_base = R.T @ (np.array([base_x, base_y, table_z]) - origin)
-                z_fwd = max(0.1, -float(p_cam_base[2]))
+                p_cam_obj = R.T @ (np.array([cx_w, cy_w, table_z + 0.35 * phys_height_m]) - origin)
+                z_fwd = max(0.1, -float(p_cam_obj[2]))
                 phys_diam_m = abs(u_right - u_left) * z_fwd / float(K[0, 0])
             else:
-                phys_diam_m = float(np.percentile(valid_b[:, 0], 95) - np.percentile(valid_b[:, 0], 5))
-
-            # Top edge ray -> closest intersection with vertical line (x=base_x, y=base_y, z)
-            v_top = float(np.percentile(ys, 2))
-            top_sel = ys <= float(np.percentile(ys, 10))
-            u_top = float(np.median(xs[top_sel])) if int(np.sum(top_sel)) >= 3 else float(np.mean(xs))
-            o_t, d_t_arr = _usd_rays(K, T, np.array([u_top]), np.array([v_top]))
-            d_t = d_t_arr[0]
-            # Minimize ||(o_xy + t * d_xy) - base_xy||^2
-            denom_xy = float(d_t[0] * d_t[0] + d_t[1] * d_t[1])
-            if denom_xy > 1e-8:
-                t_vert = float(((base_x - o_t[0]) * d_t[0] + (base_y - o_t[1]) * d_t[1]) / denom_xy)
-                top_z = float(o_t[2] + t_vert * d_t[2]) if t_vert > 0 else table_z
-            else:
-                top_z = table_z
-            phys_height_m = max(0.0, min(0.45, top_z - table_z))
+                phys_diam_m = float(meas.get("size_xy_m", [0.04, 0.04])[0])
 
             items.append({
                 "id": len(items) + 1,
                 "label": label,
                 "score": round(float(score), 3),
                 "bbox_xyxy": [round(float(v), 1) for v in box],
+                "edge_clipped": edge_clipped,
                 "base_xyz": [round(base_x, 4), round(base_y, 4), round(table_z, 4)],
-                "top_xyz": [round(base_x, 4), round(base_y, 4), round(table_z + phys_height_m, 4)],
+                "center_xyz": meas["center_xyz"],
+                "top_xyz": meas["top_xyz"],
                 "physical_height_mm": round(phys_height_m * 1000.0, 1),
+                "height_clamped": meas["height_clamped"],
                 "physical_diameter_mm": round(phys_diam_m * 1000.0, 1),
                 "height_m": round(phys_height_m, 4),
                 "diameter_m": round(phys_diam_m, 4),
+                "geometry_source": raw_meta.get("mode", self.depth_backend_name),
             })
 
         # Sort largest-to-smallest by physical height then diameter (convenient for nesting dolls / bowls)
@@ -1230,6 +1639,8 @@ class PerceptionEngine:
             "frame": frame_path.name,
             "query": queries,
             "count": len(items),
+            "filtered_count": len(filtered_out),
+            "depth_calibration": depth_info,
             "overlay_path": sandbox_path,
             "objects": items,
         }
@@ -1238,13 +1649,25 @@ class PerceptionEngine:
         op = message.get("operation")
         params = message.get("params") or {}
         if op == "ping":
-            return {"ready": True, "device": self.device, "models": ["grounding-dino-base", "sam2.1-hiera-small", "depth-anything-v2-metric-indoor-base"]}
+            depth_label = self.da3_model_id if self.depth_backend_name == "da3" else self.depth_model_id
+            return {
+                "ready": True,
+                "device": self.device,
+                "depth_backend": self.depth_backend_name,
+                "models": ["grounding-dino-base", "sam2.1-hiera-small", depth_label],
+            }
+        if op in ("scene", "upsert_box", "upsert_rod", "upsert_points", "exclude", "remove_manual"):
+            return self.scene.command(op, params)
+        if op == "triangulate_n_views":
+            return triangulate_n_views(**params)
         if op == "segment":
             return self.handle_segment(params)
         if op == "segment_points":
             return self.handle_segment_points(params)
         if op == "depth_3d":
             return self.handle_depth_3d(params)
+        if op == "query_points":
+            return self.handle_query_points(params)
         if op == "triangulate":
             return self.handle_triangulate(params)
         if op == "visual_diff":
@@ -1263,17 +1686,37 @@ class PerceptionEngine:
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.connection.settimeout(120)
-        try:
-            raw = self.rfile.readline(MAX_MESSAGE)
-            if not raw:
+        while True:
+            try:
+                first = self.rfile.read(1)
+            except (ConnectionError, TimeoutError):
                 return
-            message = json.loads(raw)
-            result = self.server.engine.dispatch(message)
-            reply = {"ok": True, "result": result}
-        except Exception as exc:
-            traceback.print_exc()
-            reply = {"ok": False, "error": str(exc)}
-        self.wfile.write(json.dumps(reply, allow_nan=False).encode() + b"\n")
+            if not first:
+                return
+            framed = first != b"{"
+            try:
+                message = read_message(self.rfile, first) if framed else json.loads(first + self.rfile.readline(MAX_MESSAGE))
+                result = self.server.engine.dispatch(message)
+                depth = result.get("depth_calibration") or {}
+                if depth.get("mode"):
+                    measured = [o["height_clamped"] for o in result.get("objects", []) if "height_clamped" in o]
+                    print(f"[perception] {message.get('operation')} {result.get('frame')} "
+                          f"mode={depth['mode']} views={depth.get('num_views')} "
+                          f"calibration={depth.get('method')} clamped={sum(measured)}/{len(measured)}", flush=True)
+                reply = {"ok": True, "state" if framed else "result": result}
+                wire = encode(reply) if framed else json.dumps(reply, allow_nan=False).encode() + b"\n"
+            except EOFError:
+                return
+            except Exception as exc:
+                traceback.print_exc()
+                reply = {"ok": False, "error": str(exc)}
+                wire = encode(reply) if framed else json.dumps(reply).encode() + b"\n"
+            try:
+                self.wfile.write(wire)
+            except (ConnectionError, TimeoutError):
+                return
+            if not framed:
+                return
 
 
 class PerceptionServer(socketserver.ThreadingUnixStreamServer):
@@ -1285,12 +1728,20 @@ def main() -> int:
     parser.add_argument("socket", type=Path)
     parser.add_argument("--frames-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--scene-socket", type=Path)
     parser.add_argument("--out-prefix", default="/workspace/_perception")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--gd-model", default=DEFAULT_GD_MODEL)
     parser.add_argument("--sam-model", default=DEFAULT_SAM_MODEL)
     parser.add_argument("--depth-model", default=DEFAULT_DEPTH_MODEL)
+    parser.add_argument("--depth-backend", choices=("auto", "da3", "dav2"), default="auto")
+    parser.add_argument("--da3-model", default=DEFAULT_DA3_MODEL)
     args = parser.parse_args()
+
+    scene_client = Client(args.scene_socket) if args.scene_socket else None
+
+    def sync_scene(**payload):
+        return scene_client.call("sync_scene", **payload)
 
     engine = PerceptionEngine(
         args.frames_dir,
@@ -1300,6 +1751,9 @@ def main() -> int:
         gd_model_id=args.gd_model,
         sam_model_id=args.sam_model,
         depth_model_id=args.depth_model,
+        depth_backend=args.depth_backend,
+        da3_model_id=args.da3_model,
+        scene_sync=sync_scene if scene_client else None,
     )
     args.socket.unlink(missing_ok=True)
     server = PerceptionServer(str(args.socket), Handler)

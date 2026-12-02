@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from robodojo_rua.bridge.ipc import request
+from robodojo_rua.bridge.rpc import RobotClient
 
 
 def main():
@@ -17,13 +18,27 @@ def main():
     parser.add_argument("operation")
     parser.add_argument("--socket", required=True)
     parser.add_argument("--action")
+    parser.add_argument("--payload", help="JSON object for preview, run or action_status")
     args = parser.parse_args()
     try:
-        payload = {"action": json.loads(args.action)} if args.action is not None else None
-        if payload is not None and not isinstance(payload["action"], dict):
-            raise ValueError("Action must be a JSON object")
-        state = request(args.socket, args.operation, payload)
-    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+        payload = json.loads(args.payload) if args.payload is not None else {}
+        if not isinstance(payload, dict):
+            raise ValueError("Payload must be a JSON object")
+        if args.action is not None:
+            payload["action"] = json.loads(args.action)
+        methods = {"observe", "act", "preview", "run", "execute_trajectory"}
+        gateway = Path(args.socket).name != "sim.sock"
+        if gateway and (args.operation in methods or args.operation == "action_status"):
+            with RobotClient(args.socket) as client:
+                if args.operation == "preview":
+                    state = client.preview(payload["steps"], guards=payload.get("guards"))
+                elif args.operation == "action_status":
+                    state = client.call("action_status", **payload)
+                else:
+                    state = getattr(client, args.operation)(**payload)
+        else:
+            state = request(args.socket, args.operation, payload)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, EOFError) as exc:
         raise SystemExit(str(exc)) from None
 
     print(json.dumps(state, indent=2))

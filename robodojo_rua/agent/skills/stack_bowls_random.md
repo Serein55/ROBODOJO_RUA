@@ -32,3 +32,5 @@ Inspect `visual_diff` / verify image after each nested bowl and increment `curre
 - **NEVER pinch tangentially along a bowl rim**: always pinch radially (`pick_rim` handles this).
 - **Thin walls settle at `grip ≈ 0.015–0.04`**: do not mistake low opening for empty—confirm lift via `grasped_hint` and `visual_diff`.
 - **Budget guard (800 steps)**: reserve `>= 55` steps for `rt.return_home()`.
+
+If a micro-lift returns `needs_grasp_review`, compare the original rim patch with the current head and side views before carrying. Use `rt.cached_observation(before_observation_id)` and `rt.dual_verify_grasp(..., held_uv=...)` with corresponding points on the lifted rim. Keep the measured jaw-to-rim offset for placement.

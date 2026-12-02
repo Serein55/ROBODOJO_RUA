@@ -46,7 +46,7 @@ class RoboDojoBridge(Node):
         image.header.stamp = self.get_clock().now().to_msg()
         image.header.frame_id = "cam_head"
         image.format = "png"
-        image.data = (self.frames / state["frame"]).read_bytes()
+        image.data = (self.frames / Path(state["frame"]).name).read_bytes()
         self.camera.publish(image)
 
     def handle_operation(self, operation, _request, response):

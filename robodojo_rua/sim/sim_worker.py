@@ -40,7 +40,7 @@ class LocalPolicy:
 
 
 class Bridge:
-    def __init__(self, env, run_dir, task, seed, layout, max_actions, renderer, record_seconds, pickup_only=False):
+    def __init__(self, env, run_dir, task, seed, layout, max_actions, renderer, record_seconds):
         self.env = env
         self.run_dir = run_dir
         self.task = task
@@ -51,9 +51,6 @@ class Bridge:
         self.max_actions = env_step_lim if max_actions <= 0 else min(max_actions, env_step_lim)
         self.renderer = renderer
         self.record_seconds = record_seconds
-        self.pickup_only = pickup_only
-        self.lift_audit = []
-        self.placement = None
         self.snapshot = None
         self.initial_robot = None
         self.grip_commands = {}
@@ -160,6 +157,13 @@ class Bridge:
         obs = env.get_obs_batch(env_idx_list=[0], last_frame=True)[0]
         self.record_snapshot(obs)
         state = {name: [float(value) for value in values] for name, values in obs["state"].items()}
+        fingers = {}
+        for arm in ("left", "right"):
+            manager = env.robot_manager
+            robot = manager.get_robot_by_arm_name(f"{arm}_arm")
+            travel = manager.get_end_effector_real_val(robot, env_idx_list=[0])[0]
+            fingers[arm] = {"joint_positions_m": [float(v) for v in travel],
+                            "gap_mm": max(0.0, min(88.0, 1000.0 * float(sum(travel))))}
         if self.snapshot is None:
             self.initial_robot = state
         step = env.take_action_cnt[0]
@@ -192,9 +196,10 @@ class Bridge:
                     wrist_cameras[side] = wcam
             if wrist_cameras:
                 camera["wrist_cameras"] = wrist_cameras
-        table = env.scene_manager.config.get("env0", {}).get("Table")
-        if table is not None:
-            camera["table_surface_z"] = float(table["default_pos"][2] + table["scale"][2] / 2)
+        if self.snapshot is None:
+            from robodojo_rua.sim.table_plane import estimate_table
+            self.table_plane = estimate_table(obs.get("vision", {}), camera)
+        camera.update(self.table_plane)
         score = float(env.reward_manager.get_score()[0])
         self.max_score = max(self.max_score, score)
         # Upper bound for the current two-arm clearance sequence plus the joint return.
@@ -226,6 +231,7 @@ class Bridge:
             "camera": camera,
             "initial_robot": self.initial_robot,
             "grip_commands": self.grip_commands.copy(),
+            "gripper_readings": fingers,
             "robot": state,
         }
         if not self.renderer:
@@ -236,20 +242,7 @@ class Bridge:
             print(json.dumps(self.snapshot, allow_nan=False), file=audit)
         if self.snapshot["episode_end"] or step >= self.max_actions:
             (self.run_dir / "episode-ended").touch()
-        if self.pickup_only:
-            self.record_object_positions(step, frame)
-        if self.placement is not None:
-            self.placement.capture(self.snapshot)
         return self.snapshot
-
-    def record_object_positions(self, step, frame):
-        layout = self.env.scene_manager.layout_manager
-        objects = {}
-        for record in layout.get_layout_records(0, "Rigid"):
-            name = record["inst_name"]
-            position, _ = layout.get_instance_pose(0, inst_name=name)
-            objects[name] = [float(value) for value in position]
-        self.lift_audit.append({"step": step, "frame": frame, "objects": objects})
 
     def render_software(self, image_path):
         from isaacsim.core.utils.stage import get_current_stage
@@ -319,8 +312,6 @@ class Bridge:
     def dispatch(self, operation, action=None):
         if operation == "observe":
             return self.snapshot
-        if operation == "placement_truth" and self.placement is not None and self.placement.live:
-            return self.placement.latest
         if operation == "act":
             if action is None:
                 raise ValueError("Action is required")
@@ -350,12 +341,6 @@ class Bridge:
                     self.record_tick()
             finally:
                 endpoint.unlink(missing_ok=True)
-                if self.placement is not None:
-                    self.placement.finish()
-                if self.lift_audit:
-                    with (self.run_dir / "lift-audit.jsonl").open("w") as audit:
-                        for sample in self.lift_audit:
-                            print(json.dumps(sample, allow_nan=False), file=audit)
         self.finish_recording()
         self.env.success[0] = self.snapshot["episode_success"]
 
@@ -386,10 +371,6 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--layout", type=int, default=0)
     parser.add_argument("--max-actions", type=int, default=0, help="0 uses the task's native step_lim")
-    parser.add_argument("--pickup-only", action="store_true")
-    placement = parser.add_mutually_exclusive_group()
-    placement.add_argument("--truth-placement", action="store_true")
-    placement.add_argument("--blind-placement", action="store_true")
     parser.add_argument("--record-seconds", type=float, default=0.0)
     parser.add_argument("--cpu-renderer", type=Path, help="Python with the bpy package")
     AppLauncher.add_app_launcher_args(parser)
@@ -520,12 +501,8 @@ def main():
                     raise RuntimeError("Selected layout is invalid")
                 bridge = Bridge(
                     env, run_dir, task_name, args.seed, args.layout,
-                    args.max_actions, args.cpu_renderer, args.record_seconds, args.pickup_only,
+                    args.max_actions, args.cpu_renderer, args.record_seconds,
                 )
-                if args.truth_placement or args.blind_placement:
-                    from robodojo_rua.sim.placement_truth import PlacementTruth
-
-                    bridge.placement = PlacementTruth(env, run_dir, live=args.truth_placement)
                 env.eval_one_episode = partial(bridge.serve, endpoint)
                 env.run_eval()
             except BaseException:

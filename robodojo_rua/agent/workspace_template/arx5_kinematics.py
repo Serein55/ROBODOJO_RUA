@@ -165,6 +165,55 @@ def _fk_chain_base(q: Sequence[float]) -> list[tuple[np.ndarray, np.ndarray]]:
     return frames
 
 
+def segment_distance(p: np.ndarray, q: np.ndarray, r: np.ndarray, s: np.ndarray) -> float:
+    """Closest Euclidean distance between two finite 3D line segments (including degenerate points)."""
+    u, v, w = q - p, s - r, p - r
+    a, b, c = float(u @ u), float(u @ v), float(v @ v)
+    d, e = float(u @ w), float(v @ w)
+    if a <= 1e-12:
+        t = float(np.clip(e / c, 0.0, 1.0)) if c > 1e-12 else 0.0
+        return float(np.linalg.norm(w - t * v))
+    if c <= 1e-12:
+        t = float(np.clip(-d / a, 0.0, 1.0))
+        return float(np.linalg.norm(w + t * u))
+    den = a * c - b * b
+    t = min(1.0, max(0.0, (b * e - c * d) / den)) if den > 1e-12 else 0.0
+    f = (b * t + e) / c
+    if f < 0.0:
+        t, f = min(1.0, max(0.0, -d / a)), 0.0
+    elif f > 1.0:
+        t, f = min(1.0, max(0.0, (b - d) / a)), 1.0
+    return float(np.linalg.norm(w + t * u - f * v))
+
+
+def segment_primitive_distance(p0: np.ndarray, p1: np.ndarray, obs: dict, *, samples: int = 7) -> float:
+    """Signed distance from segment p0->p1 to a SceneModel primitive (box, rod, capsule) or legacy AABB."""
+    kind = obs.get("kind")
+    if kind in ("rod", "capsule") or ("p0" in obs and "p1" in obs):
+        r0 = np.asarray(obs["p0"], dtype=float)
+        r1 = np.asarray(obs["p1"], dtype=float)
+        return segment_distance(p0, p1, r0, r1) - float(obs["radius_m"])
+    return segment_box_distance(p0, p1, obs, samples=samples)
+
+
+def arm_pair_clearance(
+    left: Sequence[tuple[str, np.ndarray, np.ndarray, float]],
+    right: Sequence[tuple[str, np.ndarray, np.ndarray, float]],
+    handover: bool = False,
+):
+    """Yield (pair_name, signed_margin_m) between every capsule pair on left and right arms."""
+    for ln, lp, lq, lr in left:
+        for rn, rp, rq, rr in right:
+            if handover and (
+                (ln.startswith("held.") and rn.startswith("gripper"))
+                or (rn.startswith("held.") and ln.startswith("gripper"))
+            ):
+                continue
+            gap = segment_distance(lp, lq, rp, rq) - lr - rr
+            limit = 0.005 if handover and ln.startswith("gripper") and rn.startswith("gripper") else 0.025
+            yield f"left.{ln}/right.{rn}", gap - limit
+
+
 def _point_aabb_dist(p: np.ndarray, bmin: np.ndarray, bmax: np.ndarray) -> float:
     clamped = np.minimum(np.maximum(p, bmin), bmax)
     diff = p - clamped
@@ -297,11 +346,42 @@ class ARX5Kinematics:
             J[3:, i] = z_i
         return J, p_ee, R_ee
 
-    def arm_capsules(self, arm: str, q: Sequence[float]) -> list[tuple[str, np.ndarray, np.ndarray, float]]:
-        """Return world-frame 5-capsule (+ wrist camera) list: [(name, p0, p1, radius_m), ...]."""
+    def held_capsules_world(
+        self,
+        arm: str,
+        q: Sequence[float],
+        held_capsules: Sequence[dict] | None = None,
+    ) -> list[tuple[str, np.ndarray, np.ndarray, float]]:
+        """Transform local jaw-frame held-object capsules into world-frame (name, p0, p1, radius_m)."""
+        if not held_capsules:
+            return []
+        jaw, rot = self.fk_jaw(arm, q)
+        out: list[tuple[str, np.ndarray, np.ndarray, float]] = []
+        for idx, spec in enumerate(held_capsules):
+            cname = str(spec.get("name") or f"obj{idx}")
+            if not cname.startswith("held."):
+                cname = f"held.{cname}"
+            p0_loc = np.asarray(spec["p0_local"], dtype=float)
+            p1_loc = np.asarray(spec["p1_local"], dtype=float)
+            rad = float(spec["radius_m"])
+            out.append((cname, jaw + rot @ p0_loc, jaw + rot @ p1_loc, rad))
+        return out
+
+    def arm_capsules(
+        self,
+        arm: str,
+        q: Sequence[float],
+        *,
+        include_shoulder: bool = False,
+        handover_gap_mm: float | None = None,
+        held_capsules: Sequence[dict] | None = None,
+    ) -> list[tuple[str, np.ndarray, np.ndarray, float]]:
+        """Return world-frame whole-arm (+ optional held-object) capsule list: [(name, p0, p1, radius_m), ...]."""
         frames = self.fk_links(arm, q)
         caps: list[tuple[str, np.ndarray, np.ndarray, float]] = []
         for name, link_idx, lp0, lp1, radius in _LINK_CAPSULES:
+            if handover_gap_mm is not None and name == "gripper":
+                continue
             p_l, R_l = frames[link_idx]
             p0 = p_l + R_l @ np.asarray(lp0, dtype=float)
             p1 = p_l + R_l @ np.asarray(lp1, dtype=float)
@@ -309,6 +389,24 @@ class ARX5Kinematics:
         cam_idx, cam_loc, cam_r = _CAMERA_SPHERE_LOCAL
         p_c = frames[cam_idx][0] + frames[cam_idx][1] @ cam_loc
         caps.append(("wrist_camera", p_c, p_c, float(cam_r)))
+        if include_shoulder:
+            shoulder, rotation = frames[1]
+            caps.append((
+                "shoulder",
+                shoulder - rotation[:, 2] * 0.035,
+                shoulder + rotation[:, 2] * 0.050,
+                0.047,
+            ))
+        if handover_gap_mm is not None:
+            pos, rot = frames[-1]
+            caps.append(("gripper_palm", pos + rot @ [0.028, 0.0, 0.0], pos + rot @ [0.092, 0.0, 0.0], 0.034))
+            travel = max(0.0, min(88.0, float(handover_gap_mm))) / 2000.0
+            for sign, suffix in ((1.0, "positive"), (-1.0, "negative")):
+                p0 = pos + rot @ [0.096, sign * (0.017 + travel), 0.0]
+                p1 = pos + rot @ [0.149, sign * (0.002 + travel), 0.0]
+                caps.append((f"gripper_{suffix}", p0, p1, 0.013))
+        if held_capsules:
+            caps.extend(self.held_capsules_world(arm, q, held_capsules))
         return caps
 
     def check_arm_collision(
@@ -319,13 +417,20 @@ class ARX5Kinematics:
         *,
         ignore_obstacles: Sequence[str] = (),
         ignore_links: Sequence[str] = (),
+        contact_obstacles: Sequence[str] = (),
+        held_capsules: Sequence[dict] | None = None,
+        other_held_capsules: Sequence[dict] | None = None,
         table_margin: float = 0.005,
         check_table: bool = True,
+        include_shoulder: bool = True,
+        other_arm_q: Sequence[float] | None = None,
+        handover: bool = False,
     ) -> dict:
-        """Whole-arm 5-capsule collision check against registered 3D obstacle boxes and tabletop."""
-        caps = self.arm_capsules(arm, q)
+        """Whole-arm (+ held-object envelope) capsule collision check against SceneModel, tabletop, and optional other arm."""
+        caps = self.arm_capsules(arm, q, include_shoulder=include_shoulder, held_capsules=held_capsules)
         ignore_obs = set(ignore_obstacles)
         ignore_lnk = set(ignore_links)
+        contact_obs = set(contact_obstacles)
 
         min_clear = float("inf")
         worst_link = ""
@@ -336,10 +441,17 @@ class ARX5Kinematics:
             if name in ignore_lnk:
                 continue
             link_min = float("inf")
-            # Tabletop check for non-gripper links (upper_arm, elbow, forearm, wrist)
-            if check_table and name not in ("gripper",):
+            is_held = name.startswith("held.")
+            check_this_table = (
+                check_table
+                and name != "shoulder"
+                and not name.startswith("gripper")
+                and (not is_held or "tabletop" not in contact_obs)
+                and max(float(p0[1]), float(p1[1])) > -0.32
+            )
+            if check_this_table:
                 z_low = min(float(p0[2]), float(p1[2])) - radius
-                t_clear = z_low - (self.table_z + float(table_margin))
+                t_clear = z_low - (self.table_z + (0.0 if is_held else float(table_margin)))
                 if t_clear < link_min:
                     link_min = t_clear
                 if t_clear < min_clear:
@@ -347,10 +459,12 @@ class ARX5Kinematics:
                     worst_link = name
                     worst_obs = "tabletop"
             for obs in obstacles:
-                oname = str(obs.get("name", "obstacle"))
+                oname = str(obs.get("id") or obs.get("name") or "obstacle")
                 if oname in ignore_obs:
                     continue
-                d = segment_box_distance(p0, p1, obs) - radius
+                if (name.startswith("gripper") or is_held) and oname in contact_obs:
+                    continue
+                d = segment_primitive_distance(p0, p1, obs) - radius
                 if d < link_min:
                     link_min = d
                 if d < min_clear:
@@ -358,6 +472,16 @@ class ARX5Kinematics:
                     worst_link = name
                     worst_obs = oname
             per_link[name] = round(link_min, 4) if math.isfinite(link_min) else 9.99
+
+        if other_arm_q is not None:
+            other = "right" if arm == "left" else "left"
+            other_caps = self.arm_capsules(other, other_arm_q, include_shoulder=include_shoulder, held_capsules=other_held_capsules)
+            left_caps, right_caps = (caps, other_caps) if arm == "left" else (other_caps, caps)
+            for pair, margin in arm_pair_clearance(left_caps, right_caps, handover=handover):
+                if margin < min_clear:
+                    min_clear = margin
+                    worst_link = pair.split("/")[0]
+                    worst_obs = pair.split("/")[1]
 
         if not math.isfinite(min_clear):
             min_clear = 9.99
@@ -378,8 +502,10 @@ class ARX5Kinematics:
         substeps: int = 4,
         ignore_obstacles: Sequence[str] = (),
         ignore_links: Sequence[str] = (),
+        contact_obstacles: Sequence[str] = (),
+        held_capsules: Sequence[dict] | None = None,
     ) -> dict:
-        """Check whole-arm capsule clearance along an interpolated joint trajectory."""
+        """Check whole-arm (+ held-object envelope) capsule clearance along an interpolated joint trajectory."""
         if not q_waypoints:
             return {"colliding": False, "min_clearance_m": 9.99, "worst_link": "", "worst_obstacle": "", "worst_index": -1}
         qs = [np.asarray(q, dtype=float) for q in q_waypoints]
@@ -392,7 +518,9 @@ class ARX5Kinematics:
                 samples.append((idx + 1, (1.0 - t) * qs[idx] + t * qs[idx + 1]))
         for idx, q_s in samples:
             c = self.check_arm_collision(
-                arm, q_s, obstacles, ignore_obstacles=ignore_obstacles, ignore_links=ignore_links
+                arm, q_s, obstacles,
+                ignore_obstacles=ignore_obstacles, ignore_links=ignore_links,
+                contact_obstacles=contact_obstacles, held_capsules=held_capsules,
             )
             if c["min_clearance_m"] < best_min:
                 best_min = c["min_clearance_m"]
@@ -422,9 +550,10 @@ class ARX5Kinematics:
         # Base frame has +X = world +Y, +Y = world -X -> j1 ≈ atan2(-dx, dy)
         j1_guess = float(np.clip(math.atan2(-dx, max(0.05, dy)), JOINT_LOWER[0] + 0.1, JOINT_UPPER[0] - 0.1))
 
+        q_ref = np.clip(np.asarray(q_init, dtype=float), JOINT_LOWER, JOINT_UPPER) if q_init is not None else None
         seeds: list[np.ndarray] = []
-        if q_init is not None:
-            seeds.append(np.clip(np.asarray(q_init, dtype=float), JOINT_LOWER, JOINT_UPPER))
+        if q_ref is not None:
+            seeds.append(q_ref)
         seeds.append(np.array([j1_guess, 1.15, 1.35, -1.10, 0.0, 0.0], dtype=float))
         if multi_start:
             seeds.append(np.array([j1_guess, 1.65, 1.60, -1.35, 0.0, 0.0], dtype=float))
@@ -432,11 +561,39 @@ class ARX5Kinematics:
             seeds.append(np.array([j1_guess, 1.25, 1.45, -1.00, 0.0, 1.5], dtype=float))
             seeds.append(np.array([j1_guess, 1.25, 1.45, -1.00, 0.0, -1.5], dtype=float))
 
-        best: tuple[float, np.ndarray, float, float] | None = None
+        def _finalize_j6(q_vec: np.ndarray) -> np.ndarray | None:
+            """Pick the continuous J6 ±2π branch inside joint limits closest to q_ref (or 0)."""
+            ref = float(q_ref[5]) if q_ref is not None else 0.0
+            base = float(q_vec[5])
+            cands = [
+                base + k * math.tau
+                for k in (-2, -1, 0, 1, 2)
+                if JOINT_LOWER[5] <= base + k * math.tau <= JOINT_UPPER[5]
+            ]
+            if not cands:
+                return None
+            out = q_vec.copy()
+            out[5] = min(cands, key=lambda v: abs(v - ref))
+            return out
+
+        def _pack_ok(q_vec: np.ndarray, pe: float, re: float) -> dict:
+            margin = float(np.min(np.minimum(q_vec - JOINT_LOWER, JOINT_UPPER - q_vec)))
+            return {
+                "ok": True,
+                "q": q_vec.tolist(),
+                "pos_err_m": round(pe, 5),
+                "ori_err_deg": round(math.degrees(re), 3),
+                "joint_margin_rad": round(margin, 4),
+                "j6_margin_deg": round(math.degrees(min(q_vec[5] - JOINT_LOWER[5], JOINT_UPPER[5] - q_vec[5])), 1),
+            }
+
+        best_ok: tuple[float, np.ndarray, float, float] | None = None
+        best_miss: tuple[float, np.ndarray, float, float] | None = None
         I6 = np.eye(6, dtype=float)
 
-        for seed in seeds:
+        for seed_idx, seed in enumerate(seeds):
             q = seed.copy()
+            converged = False
             for _ in range(max_iters):
                 J, p_c, R_c = self.jacobian(arm, q)
                 ep = p_t - p_c
@@ -444,18 +601,19 @@ class ARX5Kinematics:
                 pe = float(np.linalg.norm(ep))
                 re = float(np.linalg.norm(er))
                 if pe <= pos_tol and re <= ori_tol_rad:
-                    # Wrap J6 into [-pi, pi] if possible and clamp
-                    q[5] = ((q[5] + math.pi) % (2.0 * math.pi)) - math.pi
-                    q = np.clip(q, JOINT_LOWER, JOINT_UPPER)
-                    margin = float(np.min(np.minimum(q - JOINT_LOWER, JOINT_UPPER - q)))
-                    return {
-                        "ok": True,
-                        "q": q.tolist(),
-                        "pos_err_m": round(pe, 5),
-                        "ori_err_deg": round(math.degrees(re), 3),
-                        "joint_margin_rad": round(margin, 4),
-                        "j6_margin_deg": round(math.degrees(min(q[5] - JOINT_LOWER[5], JOINT_UPPER[5] - q[5])), 1),
-                    }
+                    q_fin = _finalize_j6(q)
+                    if q_fin is not None:
+                        _, p_chk, R_chk = self.jacobian(arm, q_fin)
+                        pe_chk = float(np.linalg.norm(p_t - p_chk))
+                        re_chk = float(np.linalg.norm(_rot_err_vec(R_chk, R_t)))
+                        if pe_chk <= pos_tol and re_chk <= ori_tol_rad:
+                            if seed_idx == 0 and q_ref is not None:
+                                return _pack_ok(q_fin, pe_chk, re_chk)
+                            dist_cost = float(np.linalg.norm(q_fin - q_ref)) if q_ref is not None else float(np.linalg.norm(q_fin))
+                            if best_ok is None or dist_cost < best_ok[0]:
+                                best_ok = (dist_cost, q_fin, pe_chk, re_chk)
+                            converged = True
+                            break
                 # Adaptive Levenberg-Marquardt damping
                 lam = 0.015 if (pe < 0.08 and re < 0.4) else 0.06
                 err = np.concatenate([ep, 0.45 * er])
@@ -466,15 +624,19 @@ class ARX5Kinematics:
                 if step_max > 0.45:
                     dq *= 0.45 / step_max
                 q = np.clip(q + dq, JOINT_LOWER, JOINT_UPPER)
-            # Track closest near-miss
-            _, p_c, R_c = self.jacobian(arm, q)
-            pe = float(np.linalg.norm(p_t - p_c))
-            re = float(np.linalg.norm(_rot_err_vec(R_c, R_t)))
-            score = pe + 0.1 * re
-            if best is None or score < best[0]:
-                best = (score, q.copy(), pe, re)
+            if not converged:
+                _, p_c, R_c = self.jacobian(arm, q)
+                pe = float(np.linalg.norm(p_t - p_c))
+                re = float(np.linalg.norm(_rot_err_vec(R_c, R_t)))
+                score = pe + 0.1 * re
+                if best_miss is None or score < best_miss[0]:
+                    best_miss = (score, q.copy(), pe, re)
 
-        _, q_b, pe_b, re_b = best
+        if best_ok is not None:
+            _, q_ok, pe_ok, re_ok = best_ok
+            return _pack_ok(q_ok, pe_ok, re_ok)
+
+        _, q_b, pe_b, re_b = best_miss
         return {
             "ok": False,
             "q": q_b.tolist(),

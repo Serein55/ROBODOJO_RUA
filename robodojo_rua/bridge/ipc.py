@@ -5,7 +5,6 @@ import socket
 
 
 MAX_MESSAGE = 65536
-MAX_TRUTH_REPLY = 131072
 
 
 def request(path, operation, payload=None, *, timeout=60):
@@ -17,8 +16,7 @@ def request(path, operation, payload=None, *, timeout=60):
         conn.connect(str(path))
         conn.sendall(json.dumps(message).encode() + b"\n")
         with conn.makefile("rb") as stream:
-            limit = MAX_TRUTH_REPLY if operation == "placement_truth" else MAX_MESSAGE
-            raw = stream.readline(limit)
+            raw = stream.readline(MAX_MESSAGE)
             if not raw:
                 raise RuntimeError(f"Empty reply from simulator socket for {operation!r}")
             reply = json.loads(raw)
