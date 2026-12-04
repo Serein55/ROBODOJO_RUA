@@ -1,4 +1,4 @@
-"""Canonical task metadata and alias resolution for the 11-task RoboDojo suite."""
+"""Canonical task metadata and alias resolution for the 10-task RoboDojo suite."""
 
 from __future__ import annotations
 
@@ -20,13 +20,6 @@ class TaskSpec:
 
 
 TASKS: tuple[TaskSpec, ...] = (
-    TaskSpec(
-        canonical="align_blocks",
-        step_lim=200,
-        requires_return_home=True,
-        category="tool_push",
-        summary="Use the set square to push three blocks into a straight aligned row without lifting them.",
-    ),
     TaskSpec(
         canonical="classify_objects",
         step_lim=1100,
@@ -145,7 +138,7 @@ def main() -> int:
     p_res.add_argument("name")
     p_lim = sub.add_parser("step-lim", help="Print default step_lim for a task (or 0 if unknown)")
     p_lim.add_argument("name")
-    p_list = sub.add_parser("list", help="List the 11 configured tasks")
+    p_list = sub.add_parser("list", help="List the 10 configured tasks")
     p_list.add_argument("--json", action="store_true")
     args = parser.parse_args()
 

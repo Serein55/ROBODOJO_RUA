@@ -1,15 +1,7 @@
-# 11-task RoboDojo evaluation suite for RoboDojo-OpenRUA.
+# 10-task RoboDojo evaluation suite for RoboDojo-OpenRUA.
 # Aliases map user shorthand names to RoboDojo's canonical task_registry names.
 
 tasks:
-  align_blocks:
-    canonical: align_blocks
-    step_lim: 200
-    requires_return_home: true
-    aliases: []
-    category: tool_push
-    summary: Use the set square to push three blocks into a straight aligned row without lifting them.
-
   classify_objects:
     canonical: classify_objects
     step_lim: 1100

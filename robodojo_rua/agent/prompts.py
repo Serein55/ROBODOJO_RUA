@@ -14,9 +14,6 @@ from robodojo_rua.agent.task_registry import get_task_spec, resolve_task
 
 
 TASK_STRATEGY_HINTS = {
-    "align_blocks": """Locate the set square and all three blocks. Choose two visible contacts on the
-outer edge and orient the jaws along the tool. Push smoothly with both arms while keeping the blocks
-supported. Inspect the row after the main stroke and correct visible protrusion or rotation.""",
     "classify_objects": """Count and classify every visible item. Choose a consistent one-to-one
 assignment that minimizes travel, handovers and collisions. Complete baskets from left to right.
 Distinguish pixels on the rim from pixels on the floor. Verify each item settles inside and check
@@ -70,9 +67,8 @@ return both arms home fully open.""",
 
 SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 
-# 1-to-1 dedicated per-task skill routing (P3: 1 core.md + 11 layout-invariant task skills, zero cross-task coupling)
+# 1-to-1 dedicated per-task skill routing (P3: 1 core.md + 10 layout-invariant task skills, zero cross-task coupling)
 TASK_SKILL_FILE = {
-    "align_blocks": "align_blocks.md",
     "classify_objects": "classify_objects.md",
     "hang_mugs": "hang_mugs.md",
     "insert_tubes": "insert_tubes.md",

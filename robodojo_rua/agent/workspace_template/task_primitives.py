@@ -1,4 +1,4 @@
-"""Task-scoped manipulation macros and geometric detectors for the 11 RoboDojo tasks.
+"""Task-scoped manipulation macros and geometric detectors for the 10 RoboDojo tasks.
 
 All motion paths batch cleanly into continuous gateway trajectories (zero stop-and-go loops):
 - Tubes: `detect_tube_rack_holes` (with 2x5 world-plane grid completion), `detect_tubes_on_table`,
@@ -6,7 +6,7 @@ All motion paths batch cleanly into continuous gateway trajectories (zero stop-a
 - Mugs: `plan_hook_hang`, `slide_and_release`
 - Toast: `calibrate_toaster_slots`, `pick_bread_slice`, `press_down`
 - Box/Bowls/Dolls: `place_in_container`, `pick_rim`, `place_concentric`, `rank_candidates`, `execute_pick_place_macro`
-- Tools/Sweep/Push/Strike: `bimanual_sweep`, `bimanual_push`, `push_stroke`, `strike_points`
+- Tools/Sweep/Strike: `bimanual_sweep`, `strike_points`
 """
 
 from __future__ import annotations
@@ -1719,33 +1719,8 @@ def pick_bread_slice(
 
 
 # ---------------------------------------------------------------------------
-# Batched continuous tool primitives: push, press, strike, bimanual_sweep, bimanual_push
+# Batched continuous tool primitives: press, strike, bimanual_sweep
 # ---------------------------------------------------------------------------
-
-@_composite
-def push_stroke(
-    arm: str, start_xyz: Iterable[float], end_xyz: Iterable[float], yaw_deg: float = 0.0, *,
-    pitch_deg: float = 0.0, roll_deg: float = 0.0, quat: list[float] | None = None,
-    opening: float = 0.0, hover_dz: float = 0.08, lift_after: bool = True,
-) -> dict:
-    """Single-batch smooth linear push/sweep stroke at fixed orientation and height."""
-    q = _quat_norm(quat) if quat is not None else orient_quat(yaw_deg, pitch_deg, roll_deg)
-    s, e = np.asarray(list(start_xyz), dtype=float), np.asarray(list(end_xyz), dtype=float)
-    dz = np.array([0.0, 0.0, float(hover_dz)], dtype=float)
-    plan = [
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw(s + dz, q), *q], "opening": float(opening)}, "settle_ticks": 1},
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw(s, q), *q], "opening": float(opening)}, "settle_ticks": 1},
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw(e, q), *q], "opening": float(opening)}, "settle_ticks": 2},
-    ]
-    if lift_after:
-        plan.append({"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw(e + dz, q), *q], "opening": float(opening)}, "settle_ticks": 2})
-    res_run = run(plan, guards={"manipulate": True, "pos_tol_mm": 20, "rot_tol_deg": 12})
-    cur = state()
-    if not res_run["ok"]:
-        return {**summary(cur, label=f"push_{arm}_stopped", verify_arm=arm, save_verify=True),
-                "ok": False, "failed_phase": "push", "reason": _stop_reason(res_run)}
-    return {**summary(cur, label=f"push_{arm}_done", save_verify=True), "ok": True}
-
 
 @_composite
 def press_down(
@@ -2176,38 +2151,6 @@ def bimanual_sweep(
         return {**summary(cur, label="bimanual_sweep_stopped", save_verify=True),
                 "ok": False, "failed_phase": "sweep", "reason": _stop_reason(res_run), "stopped": res_run.get("stopped")}
     return {**summary(cur, label="bimanual_sweep_done", save_verify=True), "ok": True, "broom_yaw_deg": round(chosen_yaw, 1)}
-
-
-@_composite
-def bimanual_push(
-    left_start_xyz: Iterable[float], left_end_xyz: Iterable[float],
-    right_start_xyz: Iterable[float], right_end_xyz: Iterable[float],
-    left_yaw: float = 90.0, right_yaw: float = 90.0, *,
-    opening: float = 0.0, hover_dz: float = 0.07, lift_after: bool = True,
-) -> dict:
-    """Single-batch shared-clock continuous bimanual push (zero stop-and-go waypoint settling)."""
-    lq, rq = orient_quat(left_yaw, 0.0, 0.0), orient_quat(right_yaw, 0.0, 0.0)
-    ls, le = np.asarray(list(left_start_xyz), dtype=float), np.asarray(list(left_end_xyz), dtype=float)
-    rs, re = np.asarray(list(right_start_xyz), dtype=float), np.asarray(list(right_end_xyz), dtype=float)
-    dz = np.array([0.0, 0.0, float(hover_dz)], dtype=float)
-
-    def _step(lp, rp, settle: int = 1, max_tcp: float | None = None) -> dict:
-        g = {"max_tcp_step_mm": max_tcp} if max_tcp is not None else {}
-        return {
-            "kind": "move_ee", "reference": "jaw", "settle_ticks": settle, "guards": g,
-            "left": {"pose": [*flange_for_jaw(lp, lq), *lq], "opening": float(opening)},
-            "right": {"pose": [*flange_for_jaw(rp, rq), *rq], "opening": float(opening)},
-        }
-
-    plan = [_step(ls + dz, rs + dz, 1), _step(ls, rs, 1), _step(le, re, 2, max_tcp=8.0)]
-    if lift_after:
-        plan.append(_step(le + dz, re + dz, 2))
-    res_run = run(plan, guards={"manipulate": True, "pos_tol_mm": 18, "rot_tol_deg": 12})
-    cur = state()
-    if not res_run["ok"]:
-        return {**summary(cur, label="bimanual_push_stopped", save_verify=True),
-                "ok": False, "failed_phase": "push", "reason": _stop_reason(res_run)}
-    return {**summary(cur, label="bimanual_push_done", save_verify=True), "ok": True}
 
 
 # ---------------------------------------------------------------------------

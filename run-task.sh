@@ -33,7 +33,7 @@ Options:
   --perception-gpu ID  Physical GPU index for host perception gateway (default: same as --gpu)
   --depth-backend MODE Depth backend: auto, da3, or dav2 (default: auto; uses da3 on dedicated --perception-gpu, dav2 on shared GPU)
   --keep-frames        Keep all raw intermediate PNG/JPG frames after run finishes (default: prune once MP4 is saved)
-  --list-tasks         List all 11 configured tasks, aliases, and step limits
+  --list-tasks         List all 10 configured tasks, aliases, and step limits
   -h, --help           Show this help message
 EOF
 }
@@ -100,6 +100,10 @@ while (($# > 0)); do
     esac
 done
 
+if [[ "$("$host_python" robodojo_rua/agent/task_registry.py step-lim "$task")" == 0 ]]; then
+    echo "Unknown or unsupported task: $task" >&2
+    exit 2
+fi
 canonical_task=$("$host_python" robodojo_rua/agent/task_registry.py resolve "$task")
 if [[ "$canonical_task" != "$task" ]]; then
     echo "Resolved task alias '$task' -> '$canonical_task'"

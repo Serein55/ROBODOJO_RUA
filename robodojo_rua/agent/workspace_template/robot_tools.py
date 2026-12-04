@@ -3,7 +3,7 @@
 All implementation is modularized into:
   - `robot_motion.py`: Gateway RPC, SceneModel obstacle queries, kinematics, core motion/grasp/handoff.
   - `robot_vision.py`: Grounded-SAM2 and calibrated depth queries, AMP1 preview overlays, observer arm & SAM2 visual servo.
-  - `task_primitives.py`: Task-scoped geometric detectors & single-batch macros for all 11 RoboDojo tasks.
+  - `task_primitives.py`: Task-scoped geometric detectors & single-batch macros for all 10 RoboDojo tasks.
 """
 
 from robot_motion import (  # noqa: F401
@@ -131,7 +131,6 @@ from robot_vision import (  # noqa: F401
     wrist_align,
 )
 from task_primitives import (  # noqa: F401
-    bimanual_push,
     bimanual_sweep,
     calibrate_toaster_slots,
     calibrate_tube_rack,
@@ -150,7 +149,6 @@ from task_primitives import (  # noqa: F401
     place_in_container,
     plan_hook_hang,
     press_down,
-    push_stroke,
     rank_candidates,
     record_candidate_attempt,
     slide_and_release,
