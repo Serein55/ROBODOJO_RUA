@@ -1,46 +1,17 @@
-# Skill: `insert_tubes`
+# Insert three tubes
 
-## 1. Dynamic Scene Schema
-- **Target rack**: blue perforated test-tube rack (`measured_rack_top_z`, 10 large open holes `holes[i].xyz`, `occupied` flag).
-- **Movable objects**: 3 lying white plastic test tubes with orange screw caps (`grasp_xy`, `jaw_z`, `top_dir_xy` pointing bottom->cap, `side`).
-- **Keep-out obstacles**: register visible rack geometry with a stable ID and pass `rack_id` for the intended tube/rack contact during insertion.
+## Start with both arms
 
-## 2. Layout-Adaptive Decision Tree
-- Count tubes per side from `rt.detect_tubes_on_table()`. Pick `obs_arm` = the arm with **fewer** tubes (minimizes arm switching!).
-- Call `rack = rt.calibrate_tube_rack(obs_arm=obs_arm)` ONCE (~12 steps) to measure millimeter-exact `rack_top_z` via gated two-view triangulation (`<= 6.5 px`) and keep `obs_arm` parked at its clear 45°-55° side vantage.
-- Sort same-side tubes via `rt.rank_candidates(same_side_tubes, target_xy=rack_center[:2])` (lowest `rank_score` first; `priority_rank=1` is the first candidate).
-- Assign each tube to a distinct free large hole on the **same side** of the rack, spacing adjacent inserted tubes by >= 1 hole when possible so seated shafts never occlude the next insertion.
-- When switching to the other arm's remaining tube(s): pass `park_other_arm=True` into `rt.execute_tube_macro(...)` so the finished arm folds home **concurrently** in 14-DoF `fast_joint` while the working arm moves to hover over the next tube (saves ~25 steps!). Only re-position the finished arm as a side observer if `remaining_steps >= 165`.
+Detect the tubes once with `rt.detect_tubes_on_table()`. From the same images, try passive rack calibration and choose distinct visible free holes. Register the visible rack for collision checks. When two arms are free, call `rt.pick_tube_pair(left_tube, right_tube)` with two different detections: the helper previews and then runs one synchronized approach, close and lift, checking inter-arm clearance and the gap of each hand. If all tubes lie on the same side, try the tube nearest the centerline with the opposite arm and a separated outer tube with the nearer arm. Physical reach takes precedence over a detection's side label. If the preview is rejected, start a single-arm tube immediately. For a stop after motion, inspect both jaws and the new tube locations before opening or retrying.
 
-## 3. Macro-Phase Script Blueprint
-1. Before moving either arm, compare plausible tube/hole pairs with `execute_tube_macro(..., preview_only=True)`. Use the same observer, parking, rack and home reserve in execution. Read `checks` for the collision pair or budget refusal. `est_tube_steps` is the full route estimate when available.
-2. Treat the budget per unfinished tube as a soft target. For the selected feasible preview `pv`, set the absolute deadline **before** any preparation. Use the same episode-stable `attempt_id` for staging, split primitives and retries across Python calls. The SDK saves its first deadline. Re-evaluate after release or an explicit decision to abandon the tube.
-```python
-s = rt.state()
-reserve = max(42, s["home_reserve_steps"])
-available = s["remaining_steps"] - reserve
-share = available // unfinished_tubes
-deadline = s["step"] + min(available, max(share, pv["est_tube_steps"]))
-attempt_id = f"tube-{tube['id']}-first"  # ID from the initial tube list
-with rt.motion_guards(attempt_id=attempt_id, deadline_step=deadline, min_reserve_steps=reserve):
-    res = rt.execute_tube_macro(
-        arm, tube, hole["xyz"], rack_top_z, rack_id=rack_id,
-        observer_arm=obs_arm, park_other_arm=switching_arms,
-        min_reserve_steps=reserve, deadline_step=deadline,
-    )
-```
-In a later script, pass that same `attempt_id` to `insert_vertical`, `pick_and_stand_upright` or `execute_tube_macro`, or wrap low-level staging in `rt.motion_guards(attempt_id=attempt_id, min_reserve_steps=reserve)`. The original deadline still applies.
-3. On `need_view` or `grasp_alarm`, stop the approach and inspect the existing head/wrist frames. A gap alarm may be a slip or a change of orientation while the tube is still held. Check `jaw_depth_reached` and `open_and_retreat_ok` for motion completion. Confirm that the tube stayed upright in its hole using the supplied post-release frame before counting it. `seated_ok` and `release_stable_ok` are unknown without object evidence.
+For a single tube with a measured hole, use `rt.execute_tube_macro(arm, tube, hole["xyz"], rack_top_z, rack_id=rack_id)` first. It tests the side-facing orientation from pickup through entry, descent and retreat, then reuses the selected quaternion at insertion. For a pair, call that macro with `already_held=True` for each lifted tube in turn. Keep the other hand stationary and closed until its turn. Avoid parking or aiming a hand carrying a tube. If a split insertion is necessary, pass the feasible preview's `side_quat` explicitly as `quat` to `insert_vertical`; choose another clear hole if a checked route is blocked.
 
-## 4. Dedicated Perception & Motion Primitives
-- `rt.detect_tubes_on_table(save_overlay="tubes_det.jpg")`: P1-2 zero-depth-drift tabletop ray backprojection (0 sim steps).
-- `rt.calibrate_tube_rack(obs_arm, save_overlay="holes_cal.jpg")`: P1-2 + P2 gated two-view rack height calibration + all 10 hole 3D positions.
-- `rt.detect_tube_rack_holes(rack_top_z=rack_top_z, save_overlay="holes_now.jpg")`: fast post-insertion check of free vs occupied holes.
-- `rt.execute_tube_macro(...)` / `rt.pick_and_stand_upright(...)` / `rt.insert_vertical(..., auto_radial_side=True, use_pbvs=True, compliant_search=True)`.
-- Use `rt.aim_idle_arm_camera(obs_arm, rack_xyz, work_step=approach_step)` when an open idle arm can move alongside a working-arm hover. If a shared-clock preview needs extra ticks, keep the working step and decide if a separate side view is worth the budget.
-- Safe retreat: `insert_vertical` uses P1-3 `release_and_retreat` (full open + 2-step hold + horizontal `-approach` pull-back clear of the orange cap before lifting).
+## Measure while working
 
-## 5. Failure-Mode Checklist
-- **NEVER guess `rack_top_z`**: a 1.5 cm height error causes ~3 cm Y projection drift behind the rack. Always use `calibrate_tube_rack`.
-- **NEVER lift straight up right after opening on a side-grasped tube**: fingers snag the cap and tip the tube over (`insert_vertical` pulls back horizontally first).
-- **Budget guard (500 steps total)**: target `~16` calibration + `3 × 125` tubes + `~45` return-home (`~436/500`, leaving ~64 steps recovery margin). Check `step_breakdown` after each tube and ALWAYS run `rt.return_home()` with `>= 42` steps remaining so every seated tube scores cleanly.
+Use `rt.calibrate_tube_rack(obs_arm, move_observer=False, save_overlay=None)` on the existing head and wrist frames. It uses no control steps. Choose the wrist that sees the rack; either wrist can measure from its current pose. On `need_view`, use the next planned hover's arrival images, or pair the free observer's move with that hover via `rt.calibrate_tube_rack(obs_arm, work_step=hover_step)`. If the next action is a precision descent and the hole is still hidden, take one dedicated view with the free arm. Use a triangulated rack height for insertion (`triangulated_hole_count >= 2`). Reuse it while the rack stays still. After each release update occupancy from the retreat image.
+
+Choose a visible free large hole on the working side with a clear retreat — **fill back/farther holes first (far-to-near ordering)** so already-seated upright tubes never block the approach corridor of Tube 2 or Tube 3. Align the tube bottom at entry, descend and release using `rt.insert_vertical`. Pull the open jaws clear of the cap before lifting, and **immediately verify upright seating in the retreat image** (never treat `motion_ok=True` alone as seated proof!) before fetching the next tube. Use the existing wrist image for a correction if the bottom catches on the rim. After a tube is seated an unobstructed complete route for the next tube can use `rt.execute_tube_macro`; if its sweep is rejected, change the waypoint or select a clear hole using the reported collision pair. Avoid enumerating the whole rack before a visible pick.
+
+## Allocate the remaining steps
+
+Treat remaining steps divided by unfinished tubes as a planning estimate. Give a chosen tube up to 25% headroom over that share, or the measured feasible route cost if greater, within the remaining episode budget. For split calls keep one episode-stable `attempt_id` and one absolute deadline per tube. Allow normal completion of an in-progress insertion within that allowance. Pass the current gateway `home_reserve_steps` as `min_reserve_steps`; the gateway checks the return estimate at the planned endpoint. On a connected route the gateway already accounts for retreat and return. Use `rt.return_home()` after the last release or when no remaining attempt fits.

@@ -32,7 +32,9 @@ from robot_motion import (
     _composite,
     _frame_for_cam,
     _grasp_batch,
+    _invalidate_scene_cache,
     _measured_gap_mm,
+    _measured_grasp_gap,
     _opening,
     _seg_hits_rect,
     active_obstacles,
@@ -42,6 +44,7 @@ from robot_motion import (
     _quat_norm,
     _read_bgr,
     _safe_transit_to_hover,
+    _save_verify_jpg,
     _stop_reason,
     _stream_pose_path,
     _write_img,
@@ -78,6 +81,7 @@ from robot_motion import (
     solve_best_grasp_ik,
     state,
     summary,
+    tool_contact_offset,
 )
 from robot_vision import (
     _extract_servo_keypoints,
@@ -197,6 +201,15 @@ def _complete_tube_rack_grid(
     return merged if len(merged) >= len(detected) else detected
 
 
+_SEATED_TUBE_PREFIX = "seated-tube@"
+_HOLE_MATCH_M = .014  # Inside one large opening, below half the spacing between openings.
+
+
+def _seated_rods():
+    return [p for p in active_obstacles() if p.get("kind") == "rod"
+            and p["id"].startswith(_SEATED_TUBE_PREFIX)]
+
+
 def detect_tube_rack_holes(
     cam: str = "head",
     *,
@@ -261,6 +274,11 @@ def detect_tube_rack_holes(
     if complete_grid and len(large_holes) < 10:
         large_holes = _complete_tube_rack_grid(plate_mask, large_holes, z_plane, cam, cur, hsv)
 
+    if complete_grid:
+        for rod in _seated_rods():
+            nearest = min(large_holes, key=lambda h: math.dist(h["xyz"], rod["p0"]), default=None)
+            if nearest and math.dist(nearest["xyz"], rod["p0"]) < _HOLE_MATCH_M:
+                nearest.update(occupied=True, obstacle_id=rod["id"])
     large_holes.sort(key=lambda o: (o["xyz"][0], -o["xyz"][1]))
     for idx, h_obj in enumerate(large_holes, 1):
         h_obj["id"] = idx
@@ -289,6 +307,70 @@ def detect_tube_rack_holes(
         "holes": large_holes,
         "overlay_path": out_path,
     }
+
+
+def _tube_cap_pixels(cur, cam):
+    bgr = _read_bgr(_frame_for_cam(cam, cur))
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    orange = cv2.inRange(hsv, (12, 60, 165), (30, 255, 255))
+    count, _, stats, centers = cv2.connectedComponentsWithStats(orange)
+    return [centers[i] for i in range(1, count)
+            if stats[i, cv2.CC_STAT_AREA] >= 10
+            and min(stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]) >= 3]
+
+
+def refresh_seated_tube(hole_xyz, *, st=None) -> dict:
+    """Update occupied holes and collision rods from the post-retreat RGB, at zero control steps."""
+    cur = st if st is not None else state()
+    hole = [float(v) for v in hole_xyz]
+    if len(hole) != 3 or not np.isfinite(hole).all():
+        raise ValueError("hole_xyz requires the three measured world coordinates at the rack rim")
+    result = {"observation_id": cur["step"], "step_cost": 0, "occupied": None,
+              "obstacle_id": None, "scene_synced": False}
+    if not perception_available():
+        return {**result, "reason": "scene_unavailable"}
+    try:
+        rods = {r["id"]: r for r in _seated_rods()}
+        existing = min(rods, key=lambda k: math.dist(rods[k]["p0"], hole), default=None)
+        target = (existing if existing and math.dist(rods[existing]["p0"], hole) < _HOLE_MATCH_M
+                  else _SEATED_TUBE_PREFIX + ",".join(str(round(c * 1000)) for c in hole))
+        bases = {k: r["p0"] for k, r in rods.items()}
+        bases.setdefault(target, hole)
+        caps = {}
+        cameras = {}
+        for cam in ("head", "left_wrist", "right_wrist"):
+            try:
+                cameras[cam] = camera_info(cam, cur)
+                caps[cam] = _tube_cap_pixels(cur, cam)
+            except (KeyError, ValueError, OSError, cv2.error):
+                continue
+        # Associate each independently triangulated orange cap with the closest rack opening.
+        # Caps belonging to tubes lying on the table fail the height test.
+        matches = {}
+        for i, (cam, pixels) in enumerate(caps.items()):
+            for other, other_pixels in list(caps.items())[i + 1:]:
+                for uv in pixels:
+                    for other_uv in other_pixels:
+                        m = triangulate_gated(uv, cameras[cam], other_uv, cameras[other], max_reproj_px=3.)
+                        if not m["gated_ok"]:
+                            continue
+                        cap = m["xyz"]
+                        key = min(bases, key=lambda k: math.dist(bases[k][:2], cap[:2]))
+                        base = bases[key]
+                        offset = math.dist(base[:2], cap[:2])
+                        if offset < _HOLE_MATCH_M and .015 < cap[2] - base[2] < .14:
+                            if key not in matches or offset < matches[key][0]:
+                                matches[key] = (offset, cap)
+        for key, (_, cap) in matches.items():
+            if key not in rods or math.dist(rods[key]["p1"], cap) > .003:
+                _pt.upsert_rod(key, bases[key], cap, .014)
+                _invalidate_scene_cache()
+        if target in matches:
+            result.update(occupied=True, obstacle_id=target, cap_xyz=matches[target][1])
+        result.update(scene_synced=True, reason="observed" if target in matches else "need_view")
+        return result
+    except (OSError, EOFError, RuntimeError, cv2.error) as exc:
+        return {**result, "reason": "scene_update_failed", "detail": str(exc)}
 
 
 def detect_tubes_on_table(
@@ -388,8 +470,11 @@ def detect_tubes_on_table(
 
 
 @_composite
-def calibrate_tube_rack(obs_arm: str = "left", *, save_overlay: str | None = "holes_calibrated.jpg", work_step: dict | None = None) -> dict:
-    """Multi-view rack calibration: aim idle arm -> triangulate rack_top_z -> complete 2x5 hole grid."""
+def calibrate_tube_rack(obs_arm: str = "left", *, save_overlay: str | None = "holes_calibrated.jpg",
+                        work_step: dict | None = None, move_observer: bool = True) -> dict:
+    """Measure the rack plane; move_observer=False uses only the current synchronized frames."""
+    if not move_observer and work_step is not None:
+        raise ValueError("work_step requires move_observer=True")
     st_before = state()
     h_rough = detect_tube_rack_holes("head", st=st_before)
     if not h_rough.get("ok") or not h_rough.get("holes"):
@@ -399,30 +484,43 @@ def calibrate_tube_rack(obs_arm: str = "left", *, save_overlay: str | None = "ho
         float(np.mean([h["xyz"][1] for h in h_rough["holes"]])),
         float(h_rough["rack_top_z"]),
     ]
-    obs_res = aim_idle_arm_camera(obs_arm, rough_center, mode="insert", work_step=work_step)
-    cur = state()
+    cur = st_before
+    obs_cam = f"{obs_arm}_wrist"
+    observer_ok = obs_arm in cur.get("wrist_frames", {}) and obs_arm in (cur.get("camera", {}).get("wrist_cameras") or {})
+    if move_observer:
+        observer_ok = aim_idle_arm_camera(obs_arm, rough_center, mode="insert", work_step=work_step).get("ok", False)
+        cur = state()
     measured_z = float(h_rough["rack_top_z"])
     tri_samples: list[float] = []
-    if obs_res.get("ok"):
-        obs_cam = f"{obs_arm}_wrist"
+    if observer_ok:
         h_obs = detect_tube_rack_holes(obs_cam, st=cur, rack_top_z=measured_z, complete_grid=False)
         if h_obs.get("ok") and h_obs.get("holes"):
             cam_h, cam_o = camera_info("head", st_before), camera_info(obs_cam, cur)
+            matched = []
             for hh in h_rough["holes"]:
                 if hh.get("grid_inferred"):
                     continue
-                best_tri = None
                 for ho in h_obs["holes"]:
                     tri = triangulate_gated(hh["uv"], cam_h, ho["uv"], cam_o, max_reproj_px=6.5)
                     if tri.get("gated_ok") and TABLE_Z + 0.025 <= tri["xyz"][2] <= TABLE_Z + 0.14:
-                        if best_tri is None or tri["max_reproj_err_px"] < best_tri["max_reproj_err_px"]:
-                            best_tri = tri
-                if best_tri is not None:
-                    tri_samples.append(float(best_tri["xyz"][2]))
+                        matched.append((tri["max_reproj_err_px"], hh["id"], ho["id"], tri["xyz"][2]))
+            used_head, used_wrist = set(), set()
+            for _, head_id, wrist_id, z in sorted(matched):
+                if head_id not in used_head and wrist_id not in used_wrist:
+                    tri_samples.append(z)
+                    used_head.add(head_id)
+                    used_wrist.add(wrist_id)
+    if not move_observer:
+        if tri_samples:
+            median = float(np.median(tri_samples))
+            tri_samples = [z for z in tri_samples if abs(z - median) <= .005]
+        if len(tri_samples) < 2:
+            return {"ok": False, "reason": "need_view", "observer_arm": obs_arm,
+                    "triangulated_hole_count": len(tri_samples)}
     if len(tri_samples) >= 2:
         measured_z = float(np.median(tri_samples))
     h_exact = detect_tube_rack_holes("head", st=st_before, rack_top_z=measured_z, save_overlay=save_overlay, complete_grid=True)
-    h_exact.update(observer_ok=bool(obs_res.get("ok")), observer_arm=obs_arm,
+    h_exact.update(observer_ok=bool(observer_ok), observer_arm=obs_arm,
                    triangulated_hole_count=len(tri_samples), measured_rack_top_z=round(measured_z, 4))
     return h_exact
 
@@ -718,6 +816,8 @@ def insert_vertical(
         requested_target_world=[round(active_x, 4), round(active_y, 4), round(seat_z, 4)],
         target_world=[round(active_x, 4), round(active_y, 4), round(seat_z, 4)],
     )
+    if task_kind == "insert_tubes" and cur.get("task") == "insert_tubes" and target_rack_z is not None:
+        res["rack_update"] = refresh_seated_tube([x, y, target_rack_z], st=cur)
     return res
 
 
@@ -754,12 +854,61 @@ def measure_held_tube_bottom_offset(arm: str, fallback_m: float, *, observer_arm
     return round(projected[0] if projected else max(0.045, min(0.095, float(fallback_m))), 4)
 
 
+def _tube_pick_steps(tubes, bottom_offsets, park=None):
+    """Shared motion clock for one or two horizontal tube grasps."""
+    bands = {arm: [1., 86.] for arm in tubes}
+    hold = {"keep_gap_mm": bands, "max_tcp_step_mm": 12., "track_grasp_band": True}
+    approach = {"kind": "move_ee", "reference": "jaw", "space": "joint", "settle_ticks": 2,
+                "guards": {"max_tcp_step_mm": 26.}}
+    descend = {"kind": "move_ee", "reference": "jaw", "space": "cartesian", "settle_ticks": 2}
+    partial = [{"kind": "gripper", "ticks": 2} for _ in range(2)]
+    close = {"kind": "gripper", "ticks": 7, "guards": {"expect_gap_mm": bands}, "attach_on_close": {}}
+    lift = {"kind": "move_ee", "reference": "jaw", "space": "cartesian", "settle_ticks": 1, "guards": hold}
+    clear = {**lift, "space": "joint"}
+    for arm, tube in tubes.items():
+        x, y = tube["grasp_xy"]
+        z = tube.get("jaw_z", TABLE_Z + .015)
+        q = down_quat(grasp_yaw_for_top_dir(tube["top_dir_xy"]))
+        bottom = bottom_offsets[arm]
+        for step, height, opening in ((approach, z + .075, 1.), (descend, z, 1.),
+                                      (lift, z + .030, 0.), (clear, max(TABLE_Z + bottom + .024, z + .06), 0.)):
+            step[arm] = {"pose": [*flange_for_jaw([x, y, height], q), *q], "opening": opening}
+        for step, opening in zip(partial, (.45, .15)):
+            step[arm] = {"opening": opening}
+        close[arm] = {"opening": 0.}
+        close["attach_on_close"][arm] = [{"name": "tube", "p0_local": [0., 0., -bottom],
+                                         "p1_local": [0., 0., max(.015, tube.get("length_m", .11) - bottom)],
+                                         "radius_m": .014}]
+    if park:
+        approach[park] = {"q": HOME_ROBOT[f"{park}_arm_joint_state"], "opening": 1.}
+    return [approach, descend, *partial, close, lift, clear]
+
+
+@_composite
+def pick_tube_pair(left_tube: dict, right_tube: dict, *, preview_only: bool = False) -> dict:
+    """Pick and lift two distinct detected tubes together; leave both held for separate insertions."""
+    cur = state()
+    tubes = {"left": left_tube, "right": right_tube}
+    if (math.dist(left_tube["grasp_xy"], right_tube["grasp_xy"]) < 1e-5 or
+            (left_tube.get("id") is not None and left_tube["id"] == right_tube.get("id"))):
+        raise ValueError("Assign distinct detected tubes to the two arms")
+    if any((cur.get("held_capsules") or {}).values()) or any(_measured_grasp_gap(cur, a) for a in tubes):
+        return {"ok": False, "reason": "arm_already_holding", "step_cost": 0}
+    offsets = {a: t.get("bottom_below_jaw_m", .58 * t.get("length_m", .11)) for a, t in tubes.items()}
+    plan = _tube_pick_steps(tubes, offsets)
+    guards = {"manipulate": True, "cruise": True, "pos_tol_mm": 16, "rot_tol_deg": 10}
+    checked = preview(plan, guards=guards)
+    if preview_only or not checked["ok"]:
+        return checked
+    return run(plan, guards=guards, plan_digest=checked["plan_digest"], observation_id=checked["observation_id"])
+
+
 @_record_attempt
 @_composite
 @_operation_budget
 def execute_tube_macro(
     arm: str, tube: dict, hole_xyz: Sequence[float], rack_top_z: float, *,
-    observer_arm: str | None = None, park_other_arm: bool = False,
+    observer_arm: str | None = None, park_other_arm: bool = False, already_held: bool = False,
     bottom_below_jaw_m: float | None = None, require_pbvs_ok: bool = True,
     rack_id: str | None = None, min_reserve_steps: int = 40, max_tube_steps: int | None = None,
     deadline_step: int | None = None, attempt_id: str | None = None, preview_only: bool = False,
@@ -777,11 +926,14 @@ def execute_tube_macro(
     )
     deadline_step = min(int(deadline_step), cur["max_actions"]) if deadline_step is not None else cur["max_actions"]
     other = "right" if arm == "left" else "left"
-    pick_q = down_quat(grasp_yaw_for_top_dir(top_dir))
-    q = side_quat(radial_approach_yaw(arm, (hx, hy)))
+    radial = radial_approach_yaw(arm, (hx, hy))
     tube_len = float(tube.get("length_m", .11))
-    caps = [{"name": "tube", "p0_local": [0., 0., -init_bottom],
-             "p1_local": [0., 0., max(.015, tube_len - init_bottom)], "radius_m": .014}]
+    carrying = (cur.get("held_capsules") or {}).get(arm, [])
+    if carrying and not already_held:
+        return {"ok": False, "reason": "arm_already_holding", "step_cost": 0}
+    if already_held and (not any("tube" in str(c.get("name", "")).lower() for c in carrying)
+                         or _opening(cur, arm) >= .8 or _measured_gap_mm(cur, arm) < 1.):
+        return {"ok": False, "reason": "held_tube_unconfirmed", "step_cost": 0}
     entry = float(rack_top_z) + init_bottom + .012
     seat = float(rack_top_z) + max(.018, init_bottom - .036)
     over = entry + .025
@@ -790,22 +942,14 @@ def execute_tube_macro(
         return {"kind": "move_ee", "reference": "jaw", "space": space, "settle_ticks": settle,
                 arm: {"pose": [*flange_for_jaw(xyz, ori), *ori], "opening": grip}, "guards": guards or {}}
 
-    # Leave tracking margin for controller lag on long empty-arm approaches.
-    approach = move([gx, gy, gz + .075], pick_q, 1., "joint", 2, {"max_tcp_step_mm": 26.})
-    if park_other_arm and _opening(cur, other) >= .8 and not _at_home(cur["robot"], other):
-        approach[other] = {"q": HOME_ROBOT[f"{other}_arm_joint_state"], "opening": 1.}
+    park = other if (park_other_arm and not (cur.get("held_capsules") or {}).get(other)
+                     and _opening(cur, other) >= .8 and not _at_home(cur["robot"], other)) else None
+    prefix = [] if already_held else _tube_pick_steps({arm: tube}, {arm: init_bottom}, park=park)
+    grip = _opening(cur, arm) if already_held else 0.
+    if already_held:
+        gx, gy, _ = jaw_center(cur["robot"][f"{arm}_ee_pose"])
     hold = {"keep_gap_mm": {arm: [1., 86.]}, "max_tcp_step_mm": 12., "track_grasp_band": True}
     carry = {**hold, "max_payload_step_mm": 12., "max_payload_angular_accel_rad": .065}
-    prefix = [approach, move([gx, gy, gz], pick_q, 1., "cartesian", 2),
-              *[{"kind": "gripper", arm: {"opening": v}, "ticks": 2} for v in (.45, .15)],
-              {"kind": "gripper", arm: {"opening": 0.}, "ticks": 7,
-               "guards": {"expect_gap_mm": {arm: [1., 86.]}}, "attach_on_close": {arm: caps}},
-              move([gx, gy, gz + .030], pick_q, 0., "cartesian", 1, hold),
-              move([gx, gy, max(TABLE_Z + init_bottom + .024, gz + .06)], pick_q, 0., "joint", 1, hold)]
-    transit = move([hx, hy, over], q, 0., "cartesian", 2, carry)
-    axis = rotate_vec(q, [1., 0., 0.])
-    tail = _tube_tail(arm, hx, hy, entry, seat, q, [-.055 * axis[0], -.055 * axis[1], 0.],
-                      over, 0., hold, 44., rack_id)
     # Reserve two short PBVS corrections. Their actual paths depend on post-grasp RGB.
     allowance = 12
     budget = min(deadline_step - step0, cur["remaining_steps"] - int(min_reserve_steps))
@@ -813,29 +957,37 @@ def execute_tube_macro(
     checks = {}
     fit = False
     best_nominal = None
-    for route in ("combined", "rotate_first"):
-        middle = [] if route == "combined" else [move([gx, gy, over], q, 0., "joint", 1, carry)]
+    # Try radial first. Oblique approaches change both wrist clearance and the retreat direction.
+    candidates = [(route, offset) for offset in (0., -25., 25.) for route in ("combined", "rotate_first")]
+    for route, offset in candidates:
+        key = route if offset == 0 else f"{route}_{offset:+g}"
+        q = side_quat(radial + offset)
+        transit = move([hx, hy, over], q, grip, "cartesian", 2, carry)
+        axis = rotate_vec(q, [1., 0., 0.])
+        tail = _tube_tail(arm, hx, hy, entry, seat, q, [-.055 * axis[0], -.055 * axis[1], 0.],
+                          over, grip, hold, 44., rack_id)
+        middle = [] if route == "combined" else [move([gx, gy, over], q, grip, "joint", 1, carry)]
         plan = [*prefix, *middle, transit, *tail]
         pv = preview(plan, guards=guards)
-        checks[route] = pv.get("stopped") or {"ok": True}
+        checks[key] = pv.get("stopped") or {"ok": True}
         if pv.get("ok"):
             costs = pv["segment_costs"]
             total = sum(costs) + allowance
             if best_nominal is None or total < best_nominal[0]:
-                best_nominal = (total, route, pv)
+                best_nominal = (total, route, key, pv, q, offset)
             home = pv["est_return_steps"]
             available = min(budget, cur["remaining_steps"] - home - (4 if home else 0))
             if total <= available:
                 fit = True
                 break
-            checks[route] = {"reason": "budget", "est_step_cost": total, "available_steps": available}
+            checks[key] = {"reason": "budget", "est_step_cost": total, "available_steps": available}
             continue
         stop = pv.get("stopped") or {}
         # Both routes share the grasp. A common-prefix failure rules out both.
-        if stop.get("at_step", -1) < len(prefix):
+        if 0 <= stop.get("at_step", -1) < len(prefix):
             break
     if not fit and best_nominal is not None:
-        _, route, pv = best_nominal
+        _, route, key, pv, q, offset = best_nominal
     costs = pv.get("segment_costs", [])
     total = sum(costs) + allowance if costs else None
     spare = cur["remaining_steps"] - total - pv["est_return_steps"] if total is not None else None
@@ -845,12 +997,12 @@ def execute_tube_macro(
                                       "insert_release": sum(costs[-len(tail):]) if costs else None,
                                       "pbvs_allowance": allowance, "total": total},
                "spare_steps": spare, "remaining_after_home": spare,
-               "checks": checks, "route": route, "available_steps": budget, "deadline_step": deadline_step,
+               "checks": checks, "route": route, "side_yaw_deg": radial + offset, "side_quat": q, "available_steps": budget, "deadline_step": deadline_step,
                "remaining_steps": cur["remaining_steps"], "min_reserve_steps": int(min_reserve_steps)}
     if not fit:
         if total is None:
-            details["checked_prefix_steps"] = checks[route].get("est_step_cost")
-        details.update(reason=checks[route].get("reason", "preview_failed"), failed_phase="preflight")
+            details["checked_prefix_steps"] = checks[key].get("est_step_cost")
+        details.update(reason=checks[key].get("reason", "preview_failed"), failed_phase="preflight")
     if preview_only or not fit:
         return details
     # Execute the very same checked prefix. Re-anchor the contact tail to the measured tube end.
@@ -866,7 +1018,7 @@ def execute_tube_macro(
         arm, hx, hy,
         entry_z=float(rack_top_z) + eff_bottom + 0.012,
         seat_z=float(rack_top_z) + max(0.018, eff_bottom - 0.036),
-        auto_radial_side=True, use_pbvs=True, require_pbvs_ok=require_pbvs_ok,
+        quat=q, use_pbvs=True, require_pbvs_ok=require_pbvs_ok,
         observer_arm=observer_arm, target_rack_z=float(rack_top_z),
         bottom_below_jaw_m=eff_bottom, compliant_search=True,
         deadline_step=deadline_step, min_reserve_steps=min_reserve_steps, rack_id=rack_id,
@@ -874,7 +1026,7 @@ def execute_tube_macro(
     step_end = int(state()["step"])
     ins_bd = ins.get("step_breakdown") if isinstance(ins.get("step_breakdown"), dict) else {}
     ins.update(
-        macro_stage="insert", route=route, est_tube_steps=total,
+        macro_stage="insert", route=route, side_yaw_deg=radial + offset, side_quat=q, est_tube_steps=total,
         bottom_below_jaw_m=eff_bottom,
         deadline_step=deadline_step,
         step_breakdown={
@@ -1377,21 +1529,47 @@ def pick_rim(
     """Pinch a circular thin rim radially (expect_gap_mm tuned for thin ceramic/plastic walls) and lift upright."""
     before_head = state()["frame"]
     cx, cy, rad = float(center_xy[0]), float(center_xy[1]), float(radius_m)
-    chosen_phi = choose_inward_phi(arm, target_center_xy if target_center_xy is not None else (cx, cy)) if phi_deg is None else float(phi_deg)
+    base_phi = choose_inward_phi(arm, target_center_xy if target_center_xy is not None else (cx, cy)) if phi_deg is None else float(phi_deg)
+    cand_phis = (
+        [base_phi + d for d in (0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0)]
+        if phi_deg is None else [base_phi]
+    )
+    jaw_z = max(TABLE_Z + 0.012, float(rim_z) - float(pinch_depth))
+
+    chosen_phi = base_phi
     a = math.radians(chosen_phi)
     rx, ry = cx + rad * math.cos(a), cy + rad * math.sin(a)
     raw_yaw = ((chosen_phi + 90.0) % 180.0) - 90.0
     yaw_deg = _best_symmetric_yaw(arm, raw_yaw)
-    jaw_z = max(TABLE_Z + 0.012, float(rim_z) - float(pinch_depth))
-
     q_pick, tilt_used = None, 0.0
+
     if KIN is not None:
-        ik_plan = solve_best_grasp_ik(arm, [rx, ry, jaw_z], symmetry="rim", base_yaw_deg=raw_yaw, tilt_range_deg=(0.0, 14.0, 24.0, 32.0))
-        if not ik_plan.get("ok"):
+        best_cand = None
+        fallback_cand = None
+        last_ik_plan: dict = {}
+        for cand_phi in cand_phis:
+            ca = math.radians(cand_phi)
+            crx, cry = cx + rad * math.cos(ca), cy + rad * math.sin(ca)
+            craw_yaw = ((cand_phi + 90.0) % 180.0) - 90.0
+            ik_plan = solve_best_grasp_ik(arm, [crx, cry, jaw_z], symmetry="rim", base_yaw_deg=craw_yaw, tilt_range_deg=(0.0, 14.0, 24.0, 32.0))
+            last_ik_plan = ik_plan
+            if not ik_plan.get("ok"):
+                continue
+            cand = (cand_phi, crx, cry, ik_plan)
+            if fallback_cand is None:
+                fallback_cand = cand
+            c_hover = check_pose_collision(arm, [crx, cry, jaw_z + float(approach_dz)], ik_plan["quat"])
+            c_grasp = check_pose_collision(arm, [crx, cry, jaw_z], ik_plan["quat"], q_init=c_hover.get("q"))
+            if not c_hover.get("colliding", False) and not c_grasp.get("colliding", False):
+                best_cand = cand
+                break
+        picked = best_cand or fallback_cand
+        if picked is None:
             return {**summary(state(), label=f"pick_rim_{arm}_unreachable", verify_arm=arm, save_verify=False),
-                    "ok": False, "failed_phase": "ik_preflight", "reason": ik_plan.get("reason", "unreachable"),
-                    "suggest_pull_closer": bool(ik_plan.get("suggest_pull_closer", True)),
+                    "ok": False, "failed_phase": "ik_preflight", "reason": last_ik_plan.get("reason", "unreachable"),
+                    "suggest_pull_closer": bool(last_ik_plan.get("suggest_pull_closer", True)),
                     "rim_pick": {"center_xy": [round(cx, 4), round(cy, 4)], "rim_xy": [round(rx, 4), round(ry, 4)]}}
+        chosen_phi, rx, ry, ik_plan = picked
         q_pick, yaw_deg, tilt_used = ik_plan["quat"], float(ik_plan["yaw_deg"]), float(ik_plan.get("tilt_deg", 0.0))
 
     res = pick_world(
@@ -1573,51 +1751,366 @@ def push_stroke(
 def press_down(
     arm: str, x: float, y: float, top_z: float, bottom_z: float, yaw_deg: float = 0.0, *,
     pitch_deg: float = 0.0, opening: float = 0.0, hold_steps: int = 6,
+    overdrive_m: float = 0.008,
+    contact_obstacle: str | Sequence[str] | None = None,
+    preview_only: bool = False,
 ) -> dict:
-    """Single-batch vertical lever/button press from top_z to bottom_z with hold and straight retract."""
+    """Single-batch vertical lever/button press from top_z to bottom_z - overdrive_m with hold, retract & RGB diff.
+
+    Pass ``contact_obstacle`` (e.g. ``"toaster"``) to allow fingertip contact with the lever/housing
+    ONLY during the press-down/hold legs while keeping approach/retract fully collision-checked.
+    """
+    before_head = state()["frame"]
     q = orient_quat(yaw_deg, pitch_deg, 0.0)
+    press_z = max(TABLE_Z + 0.012, float(bottom_z) - max(0.0, float(overdrive_m)))
+    c_ids = [contact_obstacle] if isinstance(contact_obstacle, str) else [str(c) for c in (contact_obstacle or ())]
+    press_g = {"contact_ids": c_ids, "check_fingers": True} if c_ids else {}
     plan = [
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, top_z + 0.05], q), *q], "opening": float(opening)}, "settle_ticks": 1},
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, top_z], q), *q], "opening": float(opening)}, "settle_ticks": 1},
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, bottom_z], q), *q], "opening": float(opening)}, "settle_ticks": max(2, int(hold_steps))},
+        {"kind": "move_ee", "reference": "jaw", "space": "joint", arm: {"pose": [*flange_for_jaw([x, y, top_z + 0.05], q), *q], "opening": float(opening)}, "settle_ticks": 1},
+        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, top_z], q), *q], "opening": float(opening)}, "settle_ticks": 1, "guards": press_g},
+        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, press_z], q), *q], "opening": float(opening)}, "settle_ticks": max(3, int(hold_steps)), "guards": {**press_g, "max_tcp_step_mm": 8.0}},
         {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, top_z + 0.08], q), *q], "opening": float(opening)}, "settle_ticks": 2},
     ]
-    res_run = run(plan, guards={"manipulate": True, "pos_tol_mm": 20, "rot_tol_deg": 12})
+    guards = {"manipulate": True, "pos_tol_mm": 20, "rot_tol_deg": 12}
+    pv = preview(plan, guards=guards)
+    if not pv["ok"]:
+        # Fallback to Cartesian approach if joint approach clipped an obstacle
+        plan[0].pop("space", None)
+        pv = preview(plan, guards=guards)
+    if preview_only:
+        return {**pv, "press_z": round(press_z, 4)}
+    if not pv["ok"]:
+        return {**summary(state(), label=f"press_{arm}_rejected", verify_arm=arm, save_verify=False),
+                "ok": False, "failed_phase": "preview", "reason": _stop_reason(pv), "stopped": pv.get("stopped")}
+    res_run = run(plan, guards=guards, plan_digest=pv["plan_digest"], observation_id=pv["observation_id"])
     cur = state()
     if not res_run["ok"]:
         return {**summary(cur, label=f"press_{arm}_stopped", verify_arm=arm, save_verify=True),
-                "ok": False, "failed_phase": "press", "reason": _stop_reason(res_run)}
-    return {**summary(cur, label=f"press_{arm}_done", verify_arm=arm, save_verify=True), "ok": True}
+                "ok": False, "failed_phase": "press", "reason": _stop_reason(res_run), "stopped": res_run.get("stopped")}
+    out = {**summary(cur, label=f"press_{arm}_done", verify_arm=arm, save_verify=True), "ok": True, "press_z": round(press_z, 4)}
+    if perception_available():
+        try:
+            u, v = pixel_of([x, y, 0.5 * (float(top_z) + float(bottom_z))])
+            out["visual_diff"] = visual_diff(
+                before_head, out["frame"],
+                roi_xyxy=[max(0.0, u - 45), max(0.0, v - 45), u + 45, v + 45],
+                save_overlay=f"press_diff_{out['step']:04d}.jpg",
+            )
+        except Exception:
+            pass
+    return out
+
+
+def _detect_red_ball_uv(bgr: np.ndarray, seed_uv: Sequence[float], radius_px: int = 42) -> list[float] | None:
+    """Detect a bright red/magenta mallet ball centroid inside a tight ROI around seed_uv (pure RGB, non-privileged)."""
+    h, w = bgr.shape[:2]
+    su, sv = int(round(float(seed_uv[0]))), int(round(float(seed_uv[1])))
+    x0, x1 = max(0, su - radius_px), min(w, su + radius_px + 1)
+    y0, y1 = max(0, sv - radius_px), min(h, sv + radius_px + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    roi = bgr[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    m1 = cv2.inRange(hsv, np.array([0, 110, 90], np.uint8), np.array([12, 255, 255], np.uint8))
+    m2 = cv2.inRange(hsv, np.array([158, 110, 90], np.uint8), np.array([180, 255, 255], np.uint8))
+    mask = cv2.bitwise_or(m1, m2)
+    num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    best_uv = None
+    best_score = float("inf")
+    for cid in range(1, num):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < 12 or area > 1200:
+            continue
+        bw, bh = int(stats[cid, cv2.CC_STAT_WIDTH]), int(stats[cid, cv2.CC_STAT_HEIGHT])
+        if max(bw, bh) > 3.0 * max(1, min(bw, bh)):
+            continue
+        cu, cv_p = float(centroids[cid][0]) + x0, float(centroids[cid][1]) + y0
+        dist = math.hypot(cu - float(seed_uv[0]), cv_p - float(seed_uv[1]))
+        if dist < best_score:
+            best_score = dist
+            best_uv = [round(cu, 2), round(cv_p, 2)]
+    return best_uv
 
 
 @_composite
 def strike_points(
-    arm: str, points_xyz: Sequence[Iterable[float]], yaw_deg: float = 0.0, *,
-    pitch_deg: float = 0.0, roll_deg: float = 0.0, quat: list[float] | None = None,
-    lift_dz: float = 0.055, contact_steps: int = 4, soft_dz: float = 0.016,
+    arm: str,
+    points_xyz: Sequence[Iterable[float]],
+    yaw_deg: float = 0.0,
+    *,
+    pitch_deg: float = 0.0,
+    roll_deg: float = 0.0,
+    quat: list[float] | None = None,
+    tool_local_offset_m: Sequence[float] | None = None,
+    auto_yaw: bool = False,
+    yaw_candidates_deg: Sequence[float] | None = None,
+    lift_dz: float = 0.055,
+    contact_steps: int = 2,
+    soft_dz: float = 0.0,
+    strike_overdrive_m: float = 0.005,
+    batch_all: bool = True,
+    capture_contact_frame: bool = False,
+    observer_arm: str | None = None,
+    ball_radius_m: float = 0.009,
+    preview_only: bool = False,
 ) -> dict:
-    """Batched cushioned strike sequence with explicit lift_dz between keys and drop guard."""
-    q = _quat_norm(quat) if quat is not None else orient_quat(yaw_deg, pitch_deg, roll_deg)
+    """Continuous auto-chunked (<=18 entries/RPC) strike sequence with tool-tip targets, 0-step yaw search, and non-privileged contact feedback."""
+    pts_target = [[float(v) for v in pt][:3] for pt in points_xyz]
+    if not pts_target:
+        return {**summary(state(), label=f"strike_{arm}_empty", save_verify=False), "ok": False, "reason": "empty_points"}
     cur = state()
     grip_cmd = _opening(cur, arm)
     carry_g = _carry_guards(cur, arm, grip_cmd, watch=(grip_cmd < 0.8), allow_widen=True)
-    completed = 0
-    for idx, pt in enumerate(points_xyz):
-        x, y, z = (float(v) for v in pt)
-        steps = [
-            {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z + lift_dz], q), *q], "opening": grip_cmd}, "settle_ticks": 1},
-            {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z + soft_dz], q), *q], "opening": grip_cmd}, "settle_ticks": 0},
-            {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z], q), *q], "opening": grip_cmd}, "settle_ticks": max(1, int(contact_steps) - 2)},
-            {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z + lift_dz], q), *q], "opening": grip_cmd}, "settle_ticks": 1},
+    off_local = [float(v) for v in tool_local_offset_m][:3] if tool_local_offset_m is not None else None
+
+    def _jaw_pts_for_q(q_cand: list[float]) -> list[list[float]]:
+        if off_local is None:
+            return [list(p) for p in pts_target]
+        off_w = rotate_vec(q_cand, off_local)
+        return [[p[0] - off_w[0], p[1] - off_w[1], p[2] - off_w[2]] for p in pts_target]
+
+    chosen_yaw = float(yaw_deg)
+    q = _quat_norm(quat) if quat is not None else orient_quat(chosen_yaw, pitch_deg, roll_deg)
+    per_key_ok = [True] * len(pts_target)
+    if (auto_yaw or yaw_candidates_deg is not None) and quat is None and KIN is not None:
+        cands = list(yaw_candidates_deg) if yaw_candidates_deg is not None else [
+            float(yaw_deg), *[float(a) for a in range(-165, 181, 15) if abs(a - float(yaw_deg)) > 1.0]
         ]
-        r = run(steps, guards={**carry_g, "manipulate": True, "pos_tol_mm": 18, "rot_tol_deg": 12})
-        if not r["ok"]:
-            return {**summary(state(), label="strike_stopped", verify_arm=arm, save_verify=True),
-                    "ok": False, "failed_phase": "strike", "reason": _stop_reason(r),
-                    "completed_strikes": completed, "stopped_at_index": idx}
+        obs_list = active_obstacles()
+        q_seed0 = np.asarray(cur["robot"][f"{arm}_arm_joint_state"], dtype=float)
+        best_choice = None
+        for y_try in cands:
+            q_try = orient_quat(y_try, pitch_deg, roll_deg)
+            j_pts = _jaw_pts_for_q(q_try)
+            q_prev = q_seed0
+            flags = []
+            min_margin = 999.0
+            for jx, jy, jz in j_pts:
+                ik_h = KIN.solve_ik_jaw(arm, [jx, jy, jz + float(lift_dz)], q_try, q_init=q_prev, pos_tol=0.005, ori_tol_deg=2.5, multi_start=True)
+                if not ik_h["ok"]:
+                    flags.append(False)
+                    continue
+                if obs_list and KIN.check_arm_collision(arm, ik_h["q"], obs_list, ignore_links=("gripper",))["colliding"]:
+                    flags.append(False)
+                    continue
+                ik_c = KIN.solve_ik_jaw(arm, [jx, jy, jz], q_try, q_init=ik_h["q"], pos_tol=0.005, ori_tol_deg=2.5, multi_start=True)
+                if not ik_c["ok"]:
+                    flags.append(False)
+                    continue
+                flags.append(True)
+                q_prev = np.asarray(ik_c["q"], dtype=float)
+                min_margin = min(min_margin, float(ik_h.get("j6_margin_deg", 30.0)), float(ik_c.get("j6_margin_deg", 30.0)))
+            n_ok = sum(flags)
+            score = (n_ok, min_margin if n_ok else -999.0, -abs(((y_try - float(yaw_deg) + 180.0) % 360.0) - 180.0))
+            if best_choice is None or score > best_choice[0]:
+                best_choice = (score, y_try, q_try, flags)
+            if n_ok == len(pts_target) and min_margin >= 25.0 and abs(y_try - float(yaw_deg)) < 1.0:
+                break
+        if best_choice is not None:
+            _, chosen_yaw, q, per_key_ok = best_choice
+
+    jaw_pts = _jaw_pts_for_q(q)
+    strike_guards = {**carry_g, "manipulate": True, "pos_tol_mm": 18, "rot_tol_deg": 12, "ignore_held": True}
+    use_soft = float(soft_dz) > 0.003
+    entries_per_key = 4 if use_soft else 3
+    max_keys_per_chunk = max(1, 18 // entries_per_key)  # strictly <= 18 entries/RPC (gateway cap is 20!)
+
+    overdrive = max(0.0, min(0.015, float(strike_overdrive_m)))
+
+    def _steps_for_key(pt_jaw: list[float]) -> list[dict]:
+        x, y, z = pt_jaw
+        z_contact = z - overdrive
+        out_s = [
+            {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z + float(lift_dz)], q), *q], "opening": grip_cmd}, "settle_ticks": 0},
+        ]
+        if use_soft:
+            out_s.append({"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z + float(soft_dz)], q), *q], "opening": grip_cmd}, "settle_ticks": 0})
+        out_s.extend([
+            {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z_contact], q), *q], "opening": grip_cmd}, "settle_ticks": max(1, int(contact_steps) - 1)},
+            {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z + float(lift_dz)], q), *q], "opening": grip_cmd}, "settle_ticks": 0},
+        ])
+        return out_s
+
+    if preview_only:
+        # Preview first chunk (<=18 entries) through gateway, plus offline IK/collision check on any remaining chunks!
+        first_chunk = [st for jp in jaw_pts[:max_keys_per_chunk] for st in _steps_for_key(jp)]
+        pv = preview(first_chunk, guards=strike_guards)
+        chunk_cost = int(pv.get("est_step_cost") or pv.get("step_cost") or 0)
+        extra_keys = max(0, len(jaw_pts) - max_keys_per_chunk)
+        extra_ok = True
+        extra_stopped = None
+        if extra_keys > 0 and KIN is not None:
+            obs_list = active_obstacles()
+            for k_idx in range(max_keys_per_chunk, len(jaw_pts)):
+                jx, jy, jz = jaw_pts[k_idx]
+                for z_chk in (jz + float(lift_dz), jz - overdrive):
+                    cc = check_pose_collision(arm, [jx, jy, z_chk], q, obstacles=obs_list, ignore_links=(), include_held=False)
+                    if not cc.get("ok"):
+                        extra_ok = False
+                        extra_stopped = {"reason": "collision" if cc.get("colliding") else "ik_unreachable", "key_index": k_idx, "worst_link": cc.get("worst_link"), "worst_obstacle": cc.get("worst_obstacle")}
+                        per_key_ok[k_idx] = False
+                        break
+                if not extra_ok:
+                    break
+        per_key_est = max(12, int(round(chunk_cost / max(1, min(len(jaw_pts), max_keys_per_chunk)))))
+        total_est = chunk_cost + extra_keys * per_key_est
+        return {
+            "ok": bool(pv.get("ok")) and all(per_key_ok) and extra_ok,
+            "preview_step_cost": 0,
+            "est_step_cost": total_est,
+            "chunks_needed": int(math.ceil(len(jaw_pts) / float(max_keys_per_chunk))),
+            "all_reachable": bool(all(per_key_ok) and extra_ok),
+            "per_key_ok": per_key_ok,
+            "yaw_deg": round(chosen_yaw, 1),
+            "quat_wxyz": [round(float(v), 5) for v in q],
+            "jaw_points_xyz": [[round(v, 4) for v in jp] for jp in jaw_pts],
+            "stopped": pv.get("stopped") or extra_stopped,
+        }
+
+    # Auto-chunked continuous batch across ALL keys (<=18 entries per gateway RPC -> zero 20-step RPCError!)
+    if batch_all and not capture_contact_frame:
+        completed = 0
+        chunks_run = 0
+        for start_i in range(0, len(jaw_pts), max_keys_per_chunk):
+            sub_pts = jaw_pts[start_i:start_i + max_keys_per_chunk]
+            chunk_steps = [st for jp in sub_pts for st in _steps_for_key(jp)]
+            pv = preview(chunk_steps, guards=strike_guards)
+            if not pv.get("ok"):
+                return {
+                    **summary(state(), label="strike_chunk_preflight_failed", verify_arm=arm, save_verify=True),
+                    "ok": False, "failed_phase": "strike_batch_preview",
+                    "reason": (pv.get("stopped") or {}).get("reason", "preflight_failed"),
+                    "stopped": pv.get("stopped"), "yaw_deg": round(chosen_yaw, 1),
+                    "completed_strikes": completed, "stopped_at_index": start_i,
+                }
+            r = run(chunk_steps, guards=strike_guards, plan_digest=pv["plan_digest"], observation_id=pv["observation_id"])
+            if not r["ok"]:
+                return {
+                    **summary(state(), label="strike_stopped", verify_arm=arm, save_verify=True),
+                    "ok": False, "failed_phase": "strike_batch", "reason": _stop_reason(r),
+                    "yaw_deg": round(chosen_yaw, 1), "completed_strikes": completed, "stopped_at_index": start_i,
+                }
+            completed += len(sub_pts)
+            chunks_run += 1
+        return {
+            **summary(state(), label=f"strike_{arm}_{completed}of{len(jaw_pts)}pts_batch", verify_arm=arm, save_verify=True),
+            "ok": True, "batched": True, "chunks_run": chunks_run, "yaw_deg": round(chosen_yaw, 1),
+            "completed_strikes": completed,
+        }
+
+    completed = 0
+    contact_records: list[dict] = []
+    obs_cam = f"{observer_arm}_wrist" if observer_arm in ("left", "right") and observer_arm != arm else None
+    for idx, jp in enumerate(jaw_pts):
+        x, y, z = jp
+        tgt = pts_target[idx]
+        if capture_contact_frame:
+            down_steps = [
+                {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z + float(lift_dz)], q), *q], "opening": grip_cmd}, "settle_ticks": 0},
+            ]
+            if use_soft:
+                down_steps.append({"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z + float(soft_dz)], q), *q], "opening": grip_cmd}, "settle_ticks": 0})
+            down_steps.append({"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z - overdrive], q), *q], "opening": grip_cmd}, "settle_ticks": max(1, int(contact_steps) - 1)})
+            r_dn = run(down_steps, guards=strike_guards)
+            cur_c = state()
+            if not r_dn["ok"]:
+                return {**summary(cur_c, label="strike_stopped", verify_arm=arm, save_verify=True),
+                        "ok": False, "failed_phase": "strike_down", "reason": _stop_reason(r_dn),
+                        "completed_strikes": completed, "stopped_at_index": idx, "contact_records": contact_records}
+            c_pose = cur_c["robot"][f"{arm}_ee_pose"]
+            c_jaw = jaw_center(c_pose)
+            c_tool = tool_contact_offset(c_pose, off_local) if off_local is not None else c_jaw
+
+            # Non-privileged RGB contact feedback: detect red mallet ball in head (+ optional observer wrist)
+            head_bgr = _read_bgr(cur_c["frame"])
+            pred_uv_h = pixel_of_cam(c_tool, cam="head", st=cur_c)
+            tgt_uv_h = pixel_of_cam(tgt, cam="head", st=cur_c)
+            det_uv_h = _detect_red_ball_uv(head_bgr, pred_uv_h)
+            v_err_px = round(float(det_uv_h[1] - pred_uv_h[1]), 2) if det_uv_h is not None else None
+            u_err_px = round(float(det_uv_h[0] - pred_uv_h[0]), 2) if det_uv_h is not None else None
+
+            tri_ball_xyz = None
+            ball_clearance_mm = None
+            if obs_cam is not None and det_uv_h is not None:
+                try:
+                    obs_bgr = _read_bgr(_frame_for_cam(obs_cam, cur_c))
+                    pred_uv_o = pixel_of_cam(c_tool, cam=obs_cam, st=cur_c)
+                    det_uv_o = _detect_red_ball_uv(obs_bgr, pred_uv_o)
+                    if det_uv_o is not None:
+                        tri = triangulate_gated(det_uv_h, camera_info("head", cur_c), det_uv_o, camera_info(obs_cam, cur_c), max_reproj_px=6.5)
+                        if tri.get("gated_ok"):
+                            tri_ball_xyz = [round(float(v), 4) for v in tri["xyz"]]
+                            ball_clearance_mm = round((float(tri["xyz"][2]) - float(ball_radius_m) - float(tgt[2])) * 1000.0, 2)
+                except Exception:
+                    pass
+
+            # Save annotated contact snapshot (scale head coords into left half of verify_contact image!)
+            c_img = _save_verify_jpg(cur_c, arm, f"verify_contact_step_{cur_c['step']:04d}.jpg")
+            try:
+                vis_c = cv2.imread(str(RUN_DIR / c_img))
+                if vis_c is not None:
+                    hh, hw = head_bgr.shape[:2]
+                    vh, vw = vis_c.shape[:2]
+                    panel_w = (vw / 2.0) if vw > vh * 1.6 else float(vw)
+                    sx, sy = panel_w / float(hw), float(vh) / float(hh)
+                    tu, tv = int(round(tgt_uv_h[0] * sx)), int(round(tgt_uv_h[1] * sy))
+                    cv2.drawMarker(vis_c, (tu, tv), (0, 255, 0), cv2.MARKER_CROSS, 12, 2)
+                    pu, pv_i = int(round(pred_uv_h[0] * sx)), int(round(pred_uv_h[1] * sy))
+                    cv2.circle(vis_c, (pu, pv_i), 6, (0, 255, 255), 1)
+                    if det_uv_h is not None:
+                        du, dv = int(round(det_uv_h[0] * sx)), int(round(det_uv_h[1] * sy))
+                        cv2.circle(vis_c, (du, dv), 7, (255, 255, 0), 2)
+                    _write_img(RUN_DIR / c_img, vis_c, quality=85)
+            except Exception:
+                pass
+
+            r_up = run([{"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([x, y, z + float(lift_dz)], q), *q], "opening": grip_cmd}, "settle_ticks": 1}], guards=strike_guards)
+            cur_u = state()
+            if not r_up["ok"]:
+                return {**summary(cur_u, label="strike_lift_stopped", verify_arm=arm, save_verify=True),
+                        "ok": False, "failed_phase": "strike_lift", "reason": _stop_reason(r_up),
+                        "completed_strikes": completed, "stopped_at_index": idx, "contact_records": contact_records}
+            u_jaw = jaw_center(cur_u["robot"][f"{arm}_ee_pose"])
+
+            # Pure visual contact feedback (no proprioceptive lag heuristic)
+            if ball_clearance_mm is not None:
+                contact_hint = "likely_hit" if ball_clearance_mm <= 4.0 else "likely_hovering"
+            elif v_err_px is not None and v_err_px < -3.5:
+                contact_hint = "likely_hovering"
+            else:
+                contact_hint = "check_contact_image"
+
+            contact_records.append({
+                "index": idx,
+                "contact_step": int(cur_c["step"]),
+                "contact_verify_image": c_img,
+                "contact_head_frame": cur_c["frame"],
+                "contact_jaw_xyz": [round(float(v), 4) for v in c_jaw],
+                "contact_tool_xyz": [round(float(v), 4) for v in c_tool],
+                "actual_lift_dz_m": round(float(u_jaw[2] - c_jaw[2]), 4),
+                "pred_ball_uv_head": [round(float(pred_uv_h[0]), 1), round(float(pred_uv_h[1]), 1)],
+                "detected_ball_uv_head": det_uv_h,
+                "ball_uv_err_px": [u_err_px, v_err_px] if det_uv_h is not None else None,
+                "triangulated_ball_xyz": tri_ball_xyz,
+                "ball_bottom_clearance_mm": ball_clearance_mm,
+                "contact_hint": contact_hint,
+            })
+        else:
+            r = run(_steps_for_key(jp), guards=strike_guards)
+            if not r["ok"]:
+                return {**summary(state(), label="strike_stopped", verify_arm=arm, save_verify=True),
+                        "ok": False, "failed_phase": "strike", "reason": _stop_reason(r),
+                        "completed_strikes": completed, "stopped_at_index": idx}
         completed = idx + 1
-    return {**summary(state(), label=f"strike_{arm}_{completed}of{len(points_xyz)}pts", verify_arm=arm, save_verify=True),
-            "ok": True, "completed_strikes": completed}
+    out = {
+        **summary(state(), label=f"strike_{arm}_{completed}of{len(jaw_pts)}pts", verify_arm=arm, save_verify=True),
+        "ok": True, "batched": False, "yaw_deg": round(chosen_yaw, 1), "completed_strikes": completed,
+    }
+    if contact_records:
+        out["contact_records"] = contact_records
+        out["contact_verify_image"] = contact_records[-1]["contact_verify_image"]
+        out["contact_hint"] = contact_records[-1]["contact_hint"]
+    return out
 
 
 @_composite
@@ -1625,31 +2118,64 @@ def bimanual_sweep(
     pan_arm: str, pan_xyz: Iterable[float], pan_yaw: float,
     broom_arm: str, sweep_start_xyz: Iterable[float], sweep_end_xyz: Iterable[float], broom_yaw: float, *,
     pan_pitch: float = 0.0, pan_roll: float = 0.0, broom_pitch: float = 0.0, broom_roll: float = 0.0, hover_dz: float = 0.06,
+    pan_obstacle_id: str | Sequence[str] | None = None,
+    auto_broom_yaw: bool = True,
+    preview_only: bool = False,
 ) -> dict:
-    """Single-batch shared-clock bimanual sweep: pan_arm holds steady while broom_arm glides continuously."""
+    """Sweep with a seated, grasped pan; 0-step preview searches broom_yaw and allows brush-lip contact via support_ids."""
     if pan_arm == broom_arm or pan_arm not in ("left", "right") or broom_arm not in ("left", "right"):
         raise ValueError("pan_arm and broom_arm must be distinct ('left' and 'right')")
-    pq, bq = orient_quat(pan_yaw, pan_pitch, pan_roll), orient_quat(broom_yaw, broom_pitch, broom_roll)
+    pq = orient_quat(pan_yaw, pan_pitch, pan_roll)
     pan_pose = [*flange_for_jaw(pan_xyz, pq), *pq]
     s, e = np.asarray(list(sweep_start_xyz), dtype=float), np.asarray(list(sweep_end_xyz), dtype=float)
     dz = np.array([0.0, 0.0, float(hover_dz)], dtype=float)
     cur = state()
     pan_g, broom_g = _opening(cur, pan_arm), _opening(cur, broom_arm)
+    pan_band = _carry_guards(cur, pan_arm, pan_g).get("keep_gap_mm")
+    if not pan_band:
+        return {"ok": False, "failed_phase": "before_sweep", "reason": "pan_grasp_unconfirmed",
+                "next_allowed": "secure_pan_handle_and_verify_in_rgb", "pan_arm": pan_arm}
 
-    def _step(broom_pt, settle: int = 1) -> dict:
-        return {
-            "kind": "move_ee", "reference": "jaw", "settle_ticks": settle,
-            pan_arm: {"pose": pan_pose, "opening": pan_g},
-            broom_arm: {"pose": [*flange_for_jaw(broom_pt, bq), *bq], "opening": broom_g},
-        }
+    sup_ids = [pan_obstacle_id] if isinstance(pan_obstacle_id, str) else [str(x) for x in (pan_obstacle_id or ())]
+    sweep_g = {"support_ids": sup_ids, "check_fingers": True} if sup_ids else {}
+    guards = {"manipulate": True, "pos_tol_mm": 20, "rot_tol_deg": 12, "keep_gap_mm": pan_band}
+    cand_yaws = [float(broom_yaw) + d for d in (0.0, 15.0, -15.0, 30.0, -30.0)] if auto_broom_yaw else [float(broom_yaw)]
 
-    plan = [_step(s + dz, 1), _step(s, 1), _step(e, 2), _step(e + dz, 2)]
-    res_run = run(plan, guards={"manipulate": True, "pos_tol_mm": 20, "rot_tol_deg": 12})
+    chosen_plan = chosen_pv = None
+    chosen_yaw = float(broom_yaw)
+    last_pv = None
+    for byaw in cand_yaws:
+        bq = orient_quat(byaw, broom_pitch, broom_roll)
+        def _step(broom_pt, settle: int = 1, extra_g: dict | None = None) -> dict:
+            st = {
+                "kind": "move_ee", "reference": "jaw", "settle_ticks": settle,
+                pan_arm: {"pose": pan_pose, "opening": pan_g},
+                broom_arm: {"pose": [*flange_for_jaw(broom_pt, bq), *bq], "opening": broom_g},
+            }
+            if extra_g:
+                st["guards"] = extra_g
+            return st
+        cand_plan = [_step(s + dz, 1), _step(s, 1, sweep_g), _step(e, 2, sweep_g), _step(e + dz, 2)]
+        pv = preview(cand_plan, guards=guards)
+        last_pv = pv
+        if pv["ok"]:
+            chosen_plan, chosen_pv, chosen_yaw = cand_plan, pv, byaw
+            break
+
+    if preview_only:
+        res_pv = chosen_pv or last_pv or {"ok": False, "reason": "preview_failed"}
+        return {**res_pv, "broom_yaw_deg": round(chosen_yaw, 1)}
+    if chosen_plan is None:
+        return {**summary(cur, label="bimanual_sweep_rejected", save_verify=False),
+                "ok": False, "failed_phase": "preview", "reason": _stop_reason(last_pv or {}),
+                "stopped": (last_pv or {}).get("stopped"), "tried_broom_yaws": cand_yaws}
+
+    res_run = run(chosen_plan, guards=guards, plan_digest=chosen_pv["plan_digest"], observation_id=chosen_pv["observation_id"])
     cur = state()
     if not res_run["ok"]:
         return {**summary(cur, label="bimanual_sweep_stopped", save_verify=True),
-                "ok": False, "failed_phase": "sweep", "reason": _stop_reason(res_run)}
-    return {**summary(cur, label="bimanual_sweep_done", save_verify=True), "ok": True}
+                "ok": False, "failed_phase": "sweep", "reason": _stop_reason(res_run), "stopped": res_run.get("stopped")}
+    return {**summary(cur, label="bimanual_sweep_done", save_verify=True), "ok": True, "broom_yaw_deg": round(chosen_yaw, 1)}
 
 
 @_composite

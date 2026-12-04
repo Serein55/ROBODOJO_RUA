@@ -96,7 +96,7 @@ experimental_bearer_token = {json.dumps(key)}
     path.chmod(0o600)
 
 
-def write_chatgpt_profile(profile, auth_source, *, model="gpt-6.2-sol", effort="medium"):
+def write_chatgpt_profile(profile, auth_source, *, model="gpt-6.2-sol", effort="medium", service_tier=None):
     """Stage an isolated session profile using an existing ChatGPT Codex login (auth.json)."""
     auth_src = Path(auth_source)
     if auth_src.is_dir():
@@ -117,9 +117,11 @@ def write_chatgpt_profile(profile, auth_source, *, model="gpt-6.2-sol", effort="
         shutil.copyfile(models_cache, profile / "models_cache.json")
         (profile / "models_cache.json").chmod(0o600)
 
+    tier = (service_tier if service_tier is not None else os.environ.get("RUA_SERVICE_TIER", "")).strip()
+    tier_line = f'service_tier = {json.dumps(tier)}\n' if tier else ""
     config = f'''model = {json.dumps(model)}
 model_reasoning_effort = {json.dumps(effort)}
-web_search = "disabled"
+{tier_line}web_search = "disabled"
 suppress_unstable_features_warning = true
 '''
     path = profile / "config.toml"

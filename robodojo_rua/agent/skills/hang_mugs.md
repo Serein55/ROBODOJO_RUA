@@ -25,5 +25,6 @@
 ## 5. Failure-Mode Checklist
 - **90° Handle-Hole Rule**: NEVER point handle `h_dir` straight toward the peg (`h_dir // b_xy`); ALWAYS reuse `plan_hook_hang` (`h_target ⊥ b_xy`) on retries too.
 - **NO low tabletop `side_quat` sweeps and NO slippery center-body pinch**: ALWAYS use `down_quat` opposite-rim pinch (`pick_rim` / `plan_hook_hang`) so ceramic mugs never slip during carry.
+- **NEVER disable `verify_lift=False` on a mug grasp**: `pick_done` without lift verification does NOT prove the mug is held. Conversely, if `pick_world` returns `stopped` on a thin ceramic rim, inspect the wrist image first before re-picking — the mug may already be lifted cleanly!
 - **NO single-view Z guessing**: NEVER adjust `Z` purely from head-camera `v_handle - v_peg` (forward `-Y` offset projects identically to lower `Z`); always verify 3D alignment across two views before sliding, and confirm peg-through-handle engagement before calling `release_and_retreat`.
-- Check the gateway's predicted return reserve before starting another mug. Use the current episode budget.
+- **Whole-chain budget gate (CRITICAL for tipped mugs!)**: before starting a new mug, budget the ENTIRE chain plus `home_reserve_steps`: an **upright mug** needs `>= 160 + home_reserve_steps`; a **tipped mug** (right + set down + regrasp + hang + verify) needs `>= 280 + home_reserve_steps`! Re-check budget after righting and before any regrasp — if remaining steps cannot cover hang + verify + `return_home`, stop retrying and call `rt.return_home()` immediately to lock in the score of already-hung mugs.

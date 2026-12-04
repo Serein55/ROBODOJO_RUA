@@ -400,6 +400,8 @@ def attach_held_object(
         })
     else:
         raise ValueError("Specify either `capsules=[...]` or `kind` in ('tube', 'mug', 'box')")
+    if len(out) > 8:
+        raise ValueError(f"attach_held_object supports at most 8 capsules per arm, got {len(out)} (merge sub-parts into <=8 capsules)")
     _set_attachment(arm, out)
     return {"ok": True, "arm": arm, "capsules": [dict(c) for c in out]}
 
@@ -1165,7 +1167,7 @@ def _carry_guards(
         return {"keep_opening": {arm: [drop_thresh, 1.0]}} if watch and grip >= max(0.014, drop_thresh + 0.004) else {}
     if not gap:
         return {}
-    lo = max(float(min_gap_mm) * 0.8, 0.5 * gap)
+    lo = max(float(min_gap_mm) * 0.8, (0.4 * gap - 0.5) if gap < 8.0 else 0.5 * gap)
     hi = 88.0 if allow_widen else min(88.0, gap + max(7.0, 0.5 * gap))
     return {"keep_gap_mm": {arm: [round(lo, 2), round(hi, 2)]}, "max_tcp_step_mm": float(max_tcp_step_mm)}
 
@@ -1715,6 +1717,9 @@ def _home_status(cur: dict, arms: tuple[str, ...], *, release: bool) -> dict:
 def _fold(arms: tuple[str, ...], *, release: bool, max_steps: int) -> dict:
     result = run([{"kind": "home", **{arm: {} for arm in arms}, "release": release, "settle_ticks": min(8, max_steps)}])
     cur = state()
+    if cur.get("episode_end"):
+        diag = _home_status(cur, arms, release=release)
+        return {**summary(cur, label="episode_end", save_verify=False), **diag, "ok": True, "next_allowed": "stop"}
     if not result["ok"]:
         raise MotionStopped("fold", cur, reason=_stop_reason(result))
     diag = _home_status(cur, arms, release=release)
@@ -1732,6 +1737,9 @@ def _fold(arms: tuple[str, ...], *, release: bool, max_steps: int) -> dict:
             }
         run([polish_step], guards={"allow_final": True, "pos_tol_mm": 35, "rot_tol_deg": 7})
         cur = state()
+        if cur.get("episode_end"):
+            diag = _home_status(cur, arms, release=release)
+            return {**summary(cur, label="episode_end", save_verify=False), **diag, "ok": True, "next_allowed": "stop"}
         diag = _home_status(cur, arms, release=release)
     label = "home_reached" if diag["home_verified"] else "home_incomplete"
     res = {**summary(cur, label=label, save_verify=False), **diag, "ok": bool(diag["home_verified"])}
@@ -2032,6 +2040,8 @@ def pick_world(
     expect_gap_mm: tuple[float, float] = (1.0, 86.0),
     retry_on_slip: int = 1,
     raise_on_drop: bool = False,
+    held_size_xyz: Sequence[float] | None = None,
+    held_name: str | None = None,
 ) -> dict:
     """Safe batched pick: zero-step previewed transit -> descend -> progressive close -> micro-lift guard -> smooth lift."""
     q = _quat_norm(quat) if quat is not None else orient_quat(yaw_deg, pitch_deg, roll_deg)
@@ -2121,6 +2131,17 @@ def pick_world(
     res["dropped"] = dropped
     res["requested_target_world"] = res["target_world"] = [round(x, 4), round(y, 4), round(jaw_z, 4)]
     res["grasped_hint"] = float(grip_range[0]) <= grip <= float(grip_range[1])
+    jp = cur.get("gripper_readings", {}).get(arm, {}).get("joint_positions_m") or []
+    if len(jp) >= 2:
+        fdiff = abs(float(jp[0]) - float(jp[1])) * 1000.0
+        res["finger_diff_mm"] = round(fdiff, 2)
+        res["asymmetric_pinch"] = bool(fdiff > 4.0)
+    if (not dropped) and res["grasped_hint"] and held_size_xyz is not None and not (cur.get("held_capsules") or {}).get(arm):
+        try:
+            att = attach_held_object(arm, kind="box", size_xyz=held_size_xyz, name=held_name or "held_obj")
+            res["auto_attached"] = att.get("capsules", [])
+        except Exception:
+            pass
     if evidence is not None:
         res["grasp_verification"] = evidence
     return res
@@ -2156,9 +2177,15 @@ def place_world(
     gentle_dz: float = 0.035,
     via_xy: Sequence[float] | None = None,
     min_gap_mm: float = 1.0,
+    support_obstacle: str | Sequence[str] | None = None,
     preview_only: bool = False,
 ) -> dict:
-    """Single-batch smooth oriented placement (zero stop-and-go loops): raise -> carry -> descend -> release -> retract."""
+    """Single-batch smooth oriented placement (zero stop-and-go loops): raise -> carry -> descend -> release -> retract.
+
+    Pass ``support_obstacle`` (e.g. ``"white_base"``) when stacking onto a registered obstacle:
+    only the held object's capsule may contact ``support_obstacle`` during the final descent/release,
+    while gripper fingers, wrist, arm links, and all other obstacles remain strictly collision-checked.
+    """
     q = _quat_norm(quat) if quat is not None else orient_quat(yaw_deg, pitch_deg, roll_deg)
     cur = state()
     cur_jaw = jaw_center(cur["robot"][f"{arm}_ee_pose"])
@@ -2172,10 +2199,15 @@ def place_world(
     )
     carry_guards = _carry_guards(cur, arm, grip_cmd, watch=(grip_cmd < 0.8), min_gap_mm=min_gap_mm)
 
+    support_ids = [support_obstacle] if isinstance(support_obstacle, str) else [str(s) for s in (support_obstacle or ())]
     table_pairs = [f"{arm}.held.{cap['name'].removeprefix('held.')}/tabletop"
                    for cap in cur["held_capsules"].get(arm, [])]
+    contact_guards: dict = {"contact_pairs": table_pairs}
+    if support_ids:
+        contact_guards["support_ids"] = support_ids
+        contact_guards["check_fingers"] = True
 
-    def _build_plan(cz: float) -> list[dict]:
+    def _build_plan(cz: float, *, fast_transit: bool = False) -> list[dict]:
         legs_xy: list[tuple[float, float]] = []
         if via_xy is not None:
             if len(via_xy) == 2 and isinstance(via_xy[0], (int, float)):
@@ -2186,18 +2218,19 @@ def place_world(
             legs_xy.extend(_detour_waypoints(cur_jaw[0], cur_jaw[1], x, y, cz))
         legs_xy.append((x, y))
 
-        steps: list[dict] = [
-            {
-                "kind": "move_ee", "reference": "jaw",
+        transit_space = {"space": "joint"} if fast_transit else {}
+        steps: list[dict] = []
+        if not fast_transit or cur_jaw[2] < cz - 0.015:
+            steps.append({
+                "kind": "move_ee", "reference": "jaw", **transit_space,
                 arm: {"pose": [*flange_for_jaw([cur_jaw[0], cur_jaw[1], cz], q), *q], "opening": grip_cmd},
-                "settle_ticks": 1, "guards": carry_guards,
-            },
-        ]
+                "settle_ticks": 0 if fast_transit else 1, "guards": carry_guards,
+            })
         for idx, (wx, wy) in enumerate(legs_xy):
             steps.append({
-                "kind": "move_ee", "reference": "jaw",
+                "kind": "move_ee", "reference": "jaw", **transit_space,
                 arm: {"pose": [*flange_for_jaw([wx, wy, cz], q), *q], "opening": grip_cmd},
-                "settle_ticks": 1 if idx < len(legs_xy) - 1 else 2,
+                "settle_ticks": (0 if idx < len(legs_xy) - 1 else 1) if fast_transit else (1 if idx < len(legs_xy) - 1 else 2),
                 "guards": carry_guards,
             })
         if gentle_dz > 0.005 and cz > jaw_z + gentle_dz + 0.01:
@@ -2210,14 +2243,14 @@ def place_world(
             {
                 "kind": "move_ee", "reference": "jaw",
                 arm: {"pose": [*flange_for_jaw([x, y, jaw_z], q), *q], "opening": grip_cmd},
-                "settle_ticks": 2, "guards": {**carry_guards, "max_tcp_step_mm": 8.0, "contact_pairs": table_pairs},
+                "settle_ticks": 2, "guards": {**carry_guards, "max_tcp_step_mm": 8.0, **contact_guards},
             },
-            {"kind": "gripper", arm: {"opening": 1.0}, "ticks": 8, "guards": {"contact_pairs": table_pairs}},
-            {"kind": "hold", "ticks": 2},
+            {"kind": "gripper", arm: {"opening": 1.0}, "ticks": 7 if fast_transit else 8, "guards": contact_guards},
+            {"kind": "hold", "ticks": 1 if fast_transit else 2, **({"guards": {"check_fingers": True}} if support_ids else {})},
             {
-                "kind": "move_ee", "reference": "jaw",
+                "kind": "move_ee", "reference": "jaw", **transit_space,
                 arm: {"pose": [*flange_for_jaw([x, y, min(0.940, jaw_z + release_lift)], q), *q], "opening": 1.0},
-                "settle_ticks": 2,
+                "settle_ticks": 1 if fast_transit else 2, **({"guards": {"check_fingers": True}} if support_ids else {}),
             },
         ])
         return steps
@@ -2233,12 +2266,15 @@ def place_world(
     chosen_cz = None
     last_stop = None
     for cz in cand_zs:
-        plan = _build_plan(cz)
-        pv = preview(plan, guards=plan_guards)
-        if pv["ok"]:
-            chosen_plan, chosen_pv, chosen_cz = plan, pv, cz
+        for fast_mode in (True, False):
+            plan = _build_plan(cz, fast_transit=fast_mode)
+            pv = preview(plan, guards=plan_guards)
+            if pv["ok"]:
+                chosen_plan, chosen_pv, chosen_cz = plan, pv, cz
+                break
+            last_stop = pv.get("stopped")
+        if chosen_plan is not None:
             break
-        last_stop = pv.get("stopped")
 
     if preview_only:
         if chosen_pv is not None:
@@ -2287,9 +2323,15 @@ def place_at_pixel(
 @_composite
 def place_in_bin_world(
     arm: str, tx: float, ty: float, rim_z: float = 0.865, *,
-    carry_clearance: float = 0.065, drop_clearance: float = 0.035, lean: bool = True,
+    carry_clearance: float = 0.065, drop_clearance: float = 0.015, lean: bool = True,
+    preview_only: bool = False,
 ) -> dict:
-    """Batched transport over rear bin at rim_z, lower, release, and retract clear."""
+    """Batched transport over rear bin at rim_z, gentle low drop, release, and retract clear.
+
+    Uses 0-step previewed fast joint-space transit for high-clearance carry & retract legs
+    (falling back automatically to Cartesian if needed), keeping the final drop slow and Cartesian
+    so hard small items settle inside the basket without bouncing out.
+    """
     cur = state()
     pose = cur["robot"][f"{arm}_ee_pose"]
     grip_cmd = _opening(cur, arm)
@@ -2301,15 +2343,53 @@ def place_in_bin_world(
     cur_jaw = jaw_center(pose)
     cz = max(cur_jaw[2], rim_z + carry_clearance)
     dz = rim_z + drop_clearance
-    plan = [
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([cur_jaw[0], cur_jaw[1], cz], q), *q], "opening": grip_cmd}, "settle_ticks": 1, "guards": carry_guards},
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([tx, ty, cz], q), *q], "opening": grip_cmd}, "settle_ticks": 2, "guards": carry_guards},
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([tx, ty, dz], q), *q], "opening": grip_cmd}, "settle_ticks": 2, "guards": carry_guards},
-        {"kind": "gripper", arm: {"opening": 1.0}, "ticks": 8},
-        {"kind": "hold", "ticks": 2},
-        {"kind": "move_ee", "reference": "jaw", arm: {"pose": [*flange_for_jaw([tx, ty, cz + 0.03], q), *q], "opening": 1.0}, "settle_ticks": 2},
-    ]
-    res_run = run(plan, guards={"manipulate": True, "pos_tol_mm": 20, "rot_tol_deg": 12})
+
+    def _build_bin_plan(fast_transit: bool) -> list[dict]:
+        ts = {"space": "joint"} if fast_transit else {}
+        steps: list[dict] = []
+        if not fast_transit or cur_jaw[2] < cz - 0.015:
+            steps.append({
+                "kind": "move_ee", "reference": "jaw", **ts,
+                arm: {"pose": [*flange_for_jaw([cur_jaw[0], cur_jaw[1], cz], q), *q], "opening": grip_cmd},
+                "settle_ticks": 0 if fast_transit else 1, "guards": carry_guards,
+            })
+        steps.extend([
+            {
+                "kind": "move_ee", "reference": "jaw", **ts,
+                arm: {"pose": [*flange_for_jaw([tx, ty, cz], q), *q], "opening": grip_cmd},
+                "settle_ticks": 1 if fast_transit else 2, "guards": carry_guards,
+            },
+            {
+                "kind": "move_ee", "reference": "jaw",
+                arm: {"pose": [*flange_for_jaw([tx, ty, dz], q), *q], "opening": grip_cmd},
+                "settle_ticks": 1 if fast_transit else 2, "guards": {**carry_guards, "max_tcp_step_mm": 8.0},
+            },
+            {"kind": "gripper", arm: {"opening": 1.0}, "ticks": 6 if fast_transit else 8},
+            {"kind": "hold", "ticks": 1 if fast_transit else 2},
+            {
+                "kind": "move_ee", "reference": "jaw", **ts,
+                arm: {"pose": [*flange_for_jaw([tx, ty, cz + 0.025], q), *q], "opening": 1.0},
+                "settle_ticks": 1 if fast_transit else 2,
+            },
+        ])
+        return steps
+
+    plan_guards = {"manipulate": True, "pos_tol_mm": 20, "rot_tol_deg": 12}
+    chosen_plan = None
+    chosen_pv = None
+    for fast_mode in (True, False):
+        cand = _build_bin_plan(fast_mode)
+        pv = preview(cand, guards=plan_guards)
+        if pv["ok"]:
+            chosen_plan, chosen_pv = cand, pv
+            break
+    if preview_only:
+        if chosen_pv is not None:
+            return {**chosen_pv, "ok": True, "requested_target_world": [round(tx, 4), round(ty, 4), round(rim_z, 4)]}
+        return {**pv, "ok": False, "requested_target_world": [round(tx, 4), round(ty, 4), round(rim_z, 4)]}
+    if chosen_plan is None:
+        raise MotionStopped("place_in_bin", {**cur, "stopped": pv.get("stopped")}, reason=_stop_reason(pv))
+    res_run = run(chosen_plan, guards=plan_guards, plan_digest=chosen_pv["plan_digest"], observation_id=chosen_pv["observation_id"])
     cur = state()
     if not res_run["ok"]:
         raise MotionStopped("place_in_bin", {**cur, "stopped": res_run.get("stopped")}, reason=_stop_reason(res_run))
@@ -2598,9 +2678,9 @@ def check_direct_carry(
     tilt_candidates_deg: Sequence[float] = (0.0, 14.0, 24.0),
     exclude_ids: Sequence[str] = (),
 ) -> dict:
-    """Zero-step Target-Arm-First reachability & collision check: test if target_arm can pick AND insert without handoff."""
+    """Screen sampled pick/lift and slot poses at zero steps. Preview the connecting motions separately."""
     if KIN is None:
-        return {"direct_ok": False, "arm": target_arm, "reason": "kinematics_unavailable"}
+        return {"direct_ok": False, "arm": target_arm, "reason": "kinematics_unavailable", "path_verified": False}
     cur = state()
     q_cur = np.asarray(cur["robot"][f"{target_arm}_arm_joint_state"], dtype=float)
     obs_all = active_obstacles()
@@ -2640,7 +2720,8 @@ def check_direct_carry(
         if pick_best is not None and abs(float(tilt)) < 1e-3:
             break
     if pick_best is None:
-        return {"direct_ok": False, "arm": target_arm, "reason": "pick_unreachable_for_target_arm"}
+        return {"direct_ok": False, "arm": target_arm, "reason": "no_sampled_pick_pose",
+                "path_verified": False}
 
     # 2) Entry & seat poses (try both slot_yaw and slot_yaw+180 deg to keep wrist_camera clear of toaster!)
     slot_best = None
@@ -2667,10 +2748,12 @@ def check_direct_carry(
                 "cam_clear_m": round(float(col_cam["min_clearance_m"]), 4), "score": score,
             }
     if slot_best is None:
-        return {"direct_ok": False, "arm": target_arm, "reason": "slot_unreachable_for_target_arm"}
+        return {"direct_ok": False, "arm": target_arm, "reason": "no_sampled_slot_pose",
+                "path_verified": False}
 
     return {
         "direct_ok": True,
+        "path_verified": False,
         "arm": target_arm,
         "pick_quat": pick_best["quat"],
         "pick_yaw_deg": pick_best["yaw_deg"],

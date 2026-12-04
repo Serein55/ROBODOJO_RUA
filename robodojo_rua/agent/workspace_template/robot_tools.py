@@ -107,6 +107,7 @@ from robot_motion import (  # noqa: F401
 )
 from robot_vision import (  # noqa: F401
     aim_idle_arm_camera,
+    calibrate_tool_offset,
     depth_3d,
     dual_verify_grasp,
     measure_container,
@@ -136,9 +137,11 @@ from task_primitives import (  # noqa: F401
     calibrate_tube_rack,
     choose_inward_phi,
     detect_tube_rack_holes,
+    refresh_seated_tube,
     detect_tubes_on_table,
     execute_pick_place_macro,
     execute_tube_macro,
+    pick_tube_pair,
     insert_vertical,
     measure_held_tube_bottom_offset,
     pick_bread_slice,

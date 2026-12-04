@@ -8,8 +8,8 @@
 - Inspect `rims["overlay_path"]` to confirm the exact 3 bowls vs distractors.
 - **Choose the base bowl dynamically (NEVER hardcode a fixed base!)**: pick the bowl most comfortably inside one arm's downward workspace (`dist` to shoulder `0.28..0.44 m`, uncluttered). If ALL 3 bowls sit near extreme edges, relocate one bowl to a clear central-foreground spot first as the base.
 - Rank the remaining 2 bowls with `rt.rank_candidates(..., target_xy=base_xy, symmetry="rim")`.
-- **Far rear-center bowl handling (e.g. `layout=1`!)**: `rt.pick_rim` automatically tries `0°..32°` forward-tilted IK via `solve_best_grasp_ik`. If it returns `suggest_pull_closer=True`, immediately call `rt.pull_closer(arm, bowl_xy, pull_dist=0.12)`, re-run `rt.measure_rims("bowl")`, and pick cleanly!
-- **Opposite-side bowl**: pick with its own same-side arm, place upright onto a clear central-foreground spot via `rt.table_regrasp` / `rt.place_world`, park that arm, then nest onto the base with `base_arm`.
+- **Far rear-center bowl handling (e.g. `layout=1`!)**: `rt.pick_rim(..., phi_deg=None)` automatically sweeps 12 rim azimuths (`0°, ±30°..180°`) and `0°..32°` forward-tilted IK with 0-step collision precheck before committing. If all azimuths still return `suggest_pull_closer=True`, immediately call `rt.pull_closer(arm, bowl_xy, pull_dist=0.12)`, re-run `rt.measure_rims("bowl")`, and pick cleanly!
+- **Opposite-side bowl**: first check whether its same-side arm can reach the base directly (`place_world(..., preview_only=True)`); only stage upright onto a clear central-foreground spot via `rt.table_regrasp` / `rt.place_world` when direct placement is unreachable.
 
 ## 3. Macro-Phase Script Blueprint
 For each bowl to nest (1 clean Python call):
@@ -20,7 +20,7 @@ if p.get("suggest_pull_closer"):
 elif p["ok"] and p["grasped_hint"]:
     rt.place_concentric(arm, base_xy, current_stack_rim_z, p["rim_pick"]["rim_offset_xy"], p["rim_pick"]["yaw_deg"], layer_dz=0.026)
 ```
-Inspect `visual_diff` / verify image after each nested bowl and increment `current_stack_rim_z += 0.018`.
+**Check seating levelness IMMEDIATELY after Layer 1 release** (before fetching the 3rd bowl): inspect the head/wrist view to confirm the nested bowl sits level inside the base rim; if one edge is caught/tilted, gently tap/seat it right away before incrementing `current_stack_rim_z += 0.018`.
 
 ## 4. Dedicated Perception & Motion Primitives
 - `rt.measure_rims("bowl")`: oblique-camera rim circle fit for true 3D rim centers and radii.

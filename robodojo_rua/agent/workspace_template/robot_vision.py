@@ -375,6 +375,31 @@ def measure_rims(
         box_threshold=box_threshold,
         save_overlay=save_overlay,
     )
+    # Deduplicate overlapping rim detections (e.g., nested/duplicate GroundingDINO boxes on the same bowl)
+    for key in ("rims", "objects"):
+        items = res.get(key)
+        if isinstance(items, list) and len(items) > 1:
+            kept: list[dict] = []
+            for det in sorted(items, key=lambda d: float(d.get("score", 0.0)), reverse=True):
+                c = det.get("center_xyz")
+                if not isinstance(c, (list, tuple)) or len(c) < 2:
+                    kept.append(det)
+                    continue
+                rad = float(det.get("radius_m", 0.06))
+                dup = False
+                for prev in kept:
+                    pc = prev.get("center_xyz")
+                    if isinstance(pc, (list, tuple)) and len(pc) >= 2:
+                        prad = float(prev.get("radius_m", 0.06))
+                        if math.hypot(float(c[0]) - float(pc[0]), float(c[1]) - float(pc[1])) < max(0.045, 0.55 * min(rad, prad)):
+                            dup = True
+                            break
+                if not dup:
+                    kept.append(det)
+            if len(kept) != len(items):
+                res[key] = kept
+                res["count"] = len(kept)
+                res["deduplicated_count"] = len(items) - len(kept)
     print(f"RIMS({query}): count={res['count']} overlay={res['overlay_path']}", flush=True)
     return res
 
@@ -626,16 +651,97 @@ def remeasure_in_hand_sag(arm: str, held_uv: dict[str, Sequence[float]], *, expe
     offset = [point - origin for point, origin in zip(estimate["xyz"], jaw)]
     down = -offset[2]
     within_range = math.dist(jaw, estimate["xyz"]) <= 0.24
-    res = {
+    return {
         "ok": within_range,
         **estimate,
         "jaw_to_feature_xyz": offset,
         "below_jaw_m": down,
         "dz_sag_m": down - expected_below_m if expected_below_m is not None else None,
+        **({} if within_range else {"reason": "feature_outlier"}),
     }
-    if not within_range:
-        res["reason"] = "feature_outlier"
-    return res
+
+
+def calibrate_tool_offset(
+    arm: str,
+    samples: Sequence[dict],
+    *,
+    max_ray_err_mm: float = 6.0,
+) -> dict:
+    """Solve 3D held-tool tip offset `local_offset_m` in jaw/flange frame from >=2 head/wrist pixel observations.
+
+    Each sample is `{"obs": obs_dict_or_step_int, "uv": [u, v], "cam": "head"}` (cam defaults to "head").
+    Uses linear least squares on point-to-ray constraints `(I - r r^T)(jaw_k + R_k d_local - o_k) = 0`,
+    so even head-camera-only observations at two different wrist poses/yaws recover exact 3D `d_local`
+    without needing the tool tip inside the wrist camera FOV or assuming an arbitrary plane Z.
+    """
+    if len(samples) < 2:
+        return {"ok": False, "reason": "need_at_least_two_samples"}
+    A_rows: list[np.ndarray] = []
+    b_rows: list[np.ndarray] = []
+    parsed: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for item in samples:
+        raw_obs = item.get("obs")
+        if isinstance(raw_obs, int):
+            obs = rm.cached_observation(raw_obs)
+        elif isinstance(raw_obs, dict):
+            obs = raw_obs
+        else:
+            obs = state()
+        uv = item["uv"]
+        cam = str(item.get("cam") or "head")
+        pose = obs["robot"][f"{arm}_ee_pose"]
+        jaw = np.asarray(jaw_center(pose), dtype=float)
+        q = _quat_norm(pose[3:])
+        R = np.column_stack([
+            np.asarray(rm.rotate_vec(q, [1.0, 0.0, 0.0]), dtype=float),
+            np.asarray(rm.rotate_vec(q, [0.0, 1.0, 0.0]), dtype=float),
+            np.asarray(rm.rotate_vec(q, [0.0, 0.0, 1.0]), dtype=float),
+        ])
+        origin, ray = rm._cam_ray(float(uv[0]), float(uv[1]), cam=cam, st=obs)
+        o = np.asarray(origin, dtype=float)
+        r = np.asarray(ray, dtype=float)
+        rn = float(np.linalg.norm(r))
+        if rn < 1e-9:
+            return {"ok": False, "reason": "degenerate_ray"}
+        r = r / rn
+        P = np.eye(3, dtype=float) - np.outer(r, r)
+        A_rows.append(P @ R)
+        b_rows.append(P @ (o - jaw))
+        parsed.append((jaw, R, o, r))
+
+    A = np.vstack(A_rows)
+    b = np.concatenate(b_rows)
+    svals = np.linalg.svd(A, compute_uv=False)
+    if len(svals) < 3 or svals[2] < 0.03:
+        return {
+            "ok": False, "reason": "poor_geometric_conditioning",
+            "min_singular_value": round(float(svals[-1]) if len(svals) else 0.0, 4),
+            "hint": "Use two observations with different arm pose/yaw (>=20 deg yaw or >=6 cm translation).",
+        }
+    d_loc, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+    errs_mm: list[float] = []
+    world_pts: list[list[float]] = []
+    for jaw, R, o, r in parsed:
+        pw = jaw + R @ d_loc
+        v = pw - o
+        perp = v - float(np.dot(v, r)) * r
+        errs_mm.append(float(np.linalg.norm(perp)) * 1000.0)
+        world_pts.append([round(float(x), 4) for x in pw])
+    max_err = max(errs_mm)
+    dist_m = float(np.linalg.norm(d_loc))
+    ok = (max_err <= float(max_ray_err_mm)) and (dist_m <= 0.45)
+    out = {
+        "ok": bool(ok),
+        "local_offset_m": [round(float(x), 5) for x in d_loc],
+        "offset_norm_m": round(dist_m, 4),
+        "max_ray_err_mm": round(max_err, 2),
+        "per_sample_err_mm": [round(e, 2) for e in errs_mm],
+        "world_xyz_last": world_pts[-1],
+        "samples_used": len(parsed),
+    }
+    if not ok:
+        out["reason"] = "offset_out_of_range" if dist_m > 0.45 else "high_ray_residual"
+    return out
 
 
 def _match_lifted_feature(arm: str, before: dict, after: dict, point: Sequence[float]) -> dict[str, list[float]]:
@@ -1142,8 +1248,9 @@ def pick_aligned(
     jaw_z: float | None = None, yaw_deg: float | None = None, align_yaw: bool = True,
     hover_dz: float = 0.08, lift_dz: float = 0.14, pre_open: float = 1.0,
     max_align_iters: int = 2, box_threshold: float = 0.20,
+    auto_attach: bool = True,
 ) -> dict:
-    """Hover -> wrist_align -> pick_world -> visual_diff verification."""
+    """Hover -> wrist_align -> pick_world (auto-registers held_capsules from detected size) -> visual_diff verification."""
     before_head = state()["frame"]
     rx, ry = float(rough_xyz[0]), float(rough_xyz[1])
     rz = float(rough_xyz[2]) if len(rough_xyz) >= 3 else TABLE_Z + 0.025
@@ -1152,6 +1259,8 @@ def pick_aligned(
     final_yaw = 0.0 if yaw_deg is None else float(yaw_deg)
     final_jaw_z = jaw_z if jaw_z is not None else rz
     align_res = None
+    held_size_xyz = None
+    held_name = None
 
     if perception_available():
         align_res = wrist_align(
@@ -1160,14 +1269,24 @@ def pick_aligned(
             align_yaw=align_yaw and (yaw_deg is None), box_threshold=box_threshold,
         )
         if align_res.get("ok") and align_res.get("detection") is not None:
+            det = align_res["detection"]
             final_x, final_y = align_res["aligned_xy"]
             if align_yaw and yaw_deg is None:
                 final_yaw = align_res["aligned_yaw_deg"]
-            if jaw_z is None and "recommended_jaw_z" in align_res["detection"]:
-                final_jaw_z = float(align_res["detection"]["recommended_jaw_z"])
+            if jaw_z is None and "recommended_jaw_z" in det:
+                final_jaw_z = float(det["recommended_jaw_z"])
+            if auto_attach:
+                sxy = det.get("size_xy_m")
+                hm = det.get("height_m")
+                if isinstance(sxy, (list, tuple)) and len(sxy) >= 2 and hm is not None:
+                    held_size_xyz = [max(0.015, float(sxy[0])), max(0.015, float(sxy[1])), max(0.015, float(hm))]
+                    held_name = str(det.get("label") or "object").replace(" ", "_")[:24]
 
-    pick_res = pick_world(arm, final_x, final_y, final_jaw_z, final_yaw,
-                          approach_dz=max(0.045, hover_z - final_jaw_z), lift_dz=lift_dz, pre_open=pre_open)
+    pick_res = pick_world(
+        arm, final_x, final_y, final_jaw_z, final_yaw,
+        approach_dz=max(0.045, hover_z - final_jaw_z), lift_dz=lift_dz, pre_open=pre_open,
+        held_size_xyz=held_size_xyz, held_name=held_name,
+    )
     if align_res is not None:
         pick_res["wrist_align"] = {k: align_res.get(k) for k in ("aligned", "aligned_xy", "aligned_yaw_deg", "wrist_overlay")}
     if perception_available():
@@ -1189,6 +1308,7 @@ def place_aligned(
     align_query: str | Sequence[str] | None = None, pitch_deg: float = 0.0, roll_deg: float = 0.0,
     carry_z: float | None = None, release_lift: float = 0.09, gentle_dz: float = 0.035,
     via_xy: Sequence[float] | None = None, box_threshold: float = 0.20,
+    support_obstacle: str | Sequence[str] | None = None,
 ) -> dict:
     """High carry -> optional wrist_align -> batched place_world -> visual_diff."""
     before_head = state()["frame"]
@@ -1207,7 +1327,8 @@ def place_aligned(
             tx, ty = align_res["aligned_xy"]
 
     place_res = place_world(arm, tx, ty, tz, yaw_deg, pitch_deg=pitch_deg, roll_deg=roll_deg,
-                            carry_z=carry_z, release_lift=release_lift, gentle_dz=gentle_dz, via_xy=via_xy)
+                            carry_z=carry_z, release_lift=release_lift, gentle_dz=gentle_dz, via_xy=via_xy,
+                            support_obstacle=support_obstacle)
     if align_res is not None:
         place_res["wrist_align"] = {k: align_res.get(k) for k in ("aligned", "aligned_xy", "wrist_overlay")}
     if perception_available():

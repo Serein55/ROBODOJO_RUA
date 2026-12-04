@@ -137,7 +137,7 @@ class MotionExecutor:
 
     def reconcile_open(self, obs):
         for arm in tuple(self.attachments):
-            if obs.get("grip_commands", {}).get(arm, 0) >= .95 and self._measured_gap(obs, arm) >= 84.5:
+            if obs.get("grip_commands", {}).get(arm, 0) >= .95 and self._measured_gap(obs, arm) >= 82.0:
                 self.set_attachment(arm, [])
 
 
@@ -215,7 +215,7 @@ class MotionExecutor:
                 parsed[arm] = arm_caps
         return parsed
 
-    def _clearance(self, kin, qs, obstacles, handover, contacts=(), openings=None, held_capsules=None, contact_pairs=(), finger_geometry=False):
+    def _clearance(self, kin, qs, obstacles, handover, contacts=(), openings=None, held_capsules=None, contact_pairs=(), finger_geometry=False, support_ids=()):
         held_map = held_capsules or {}
         arms = {
             arm: kin.arm_capsules(
@@ -233,11 +233,13 @@ class MotionExecutor:
                 if (
                     link != "shoulder"
                     and not link.startswith("gripper")
-                    and (not is_held or ("tabletop" not in contacts and f"{arm}.{link}/tabletop" not in contact_pairs))
+                    and (not is_held or ("tabletop" not in contacts and "tabletop" not in support_ids and f"{arm}.{link}/tabletop" not in contact_pairs))
                     and max(p0[1], p1[1]) > -.32
                 ):
                     yield f"{arm}.{link}/tabletop", min(p0[2], p1[2]) - radius - kin.table_z
                 for obj in obstacles:
+                    if is_held and obj["id"] in support_ids:
+                        continue
                     if (link.startswith("gripper") or is_held) and (obj["id"] in contacts or f"{arm}.{link}/{obj['id']}" in contact_pairs):
                         continue
                     d = segment_primitive_distance(p0, p1, obj)
@@ -252,13 +254,14 @@ class MotionExecutor:
         obstacles = [obj for obj in self.obstacles if obj["id"] not in exclude]
         handover = guards.get("handover", False) is True
         contacts = guards.get("contact_ids", ())
+        support_ids = tuple(guards.get("support_ids", ()))
         held_capsules = guards.get("_planned_attachments")
         if held_capsules is None:
             held_capsules = {**self._parse_held_capsules(guards.get("held_capsules")), **self.attachments}
         pairs = guards.get("contact_pairs", ())
-        fingers = guards.get("check_fingers") is True
+        fingers = (guards.get("check_fingers") is True) or bool(support_ids)
         apertures = {arm: max([start_opening[arm], *(g[arm] for _, g in frames)]) for arm in ARMS}
-        start_clearance = dict(self._clearance(kin, start, obstacles, handover, contacts, start_opening, held_capsules, pairs, fingers))
+        start_clearance = dict(self._clearance(kin, start, obstacles, handover, contacts, start_opening, held_capsules, pairs, fingers, support_ids))
         last = start
         velocity = {arm: np.zeros(6) for arm in ARMS}
         speed = _number_range(guards.get("max_joint_step_rad", JOINT_STEP), .02, JOINT_STEP, "joint step")
@@ -285,13 +288,21 @@ class MotionExecutor:
                 last = qs
                 continue
             for sample in ({arm: (last[arm] + qs[arm]) * .5 for arm in ARMS}, qs):
-                for pair, clearance in self._clearance(kin, sample, obstacles, handover, contacts, apertures, held_capsules, pairs, fingers):
+                for pair, clearance in self._clearance(kin, sample, obstacles, handover, contacts, apertures, held_capsules, pairs, fingers, support_ids):
                     # Permit an already touching configuration to retreat, but
                     # never deepen it or re-enter after obtaining clearance.
                     before = start_clearance.get(pair, 0.0)
                     if clearance < min(0.0, before) - .0005:
+                        extra = {}
+                        if held_capsules:
+                            extra["active_held"] = {
+                                a: [f"held.{str(c.get('name', i)).removeprefix('held.')}" for i, c in enumerate(cs)]
+                                for a, cs in held_capsules.items() if cs
+                            }
+                        if pairs:
+                            extra["contact_pairs"] = list(pairs)
                         raise PlanError("collision", pair=pair, clearance_mm=round(clearance * 1000, 1),
-                                        at_step=step_index, at_tick=index)
+                                        at_step=step_index, at_tick=index, **extra)
                     if before < 0:
                         start_clearance[pair] = max(before, clearance)
             last = qs
@@ -326,6 +337,11 @@ class MotionExecutor:
     def _segment(self, kin, obs, start, opening, spec, guards, index):
         if not isinstance(spec, dict):
             raise ValueError("Each step must be an object")
+        if "kind" not in spec:
+            raise ValueError(
+                f"step[{index}] missing required 'kind' key "
+                f"(allowed: 'move_ee', 'move_delta', 'trajectory', 'gripper', 'hold', 'home'; got keys={sorted(spec)})"
+            )
         kind = spec["kind"]
         if kind not in {"move_ee", "move_delta", "trajectory", "gripper", "hold", "home"}:
             raise ValueError(f"Unknown motion step: {kind!r}")
@@ -341,7 +357,14 @@ class MotionExecutor:
                 raise ValueError("trajectory needs a nonempty list of frames")
             frames = []
             touched = set()
-            for frame in raw:
+            for fi, frame in enumerate(raw):
+                if not isinstance(frame, dict):
+                    raise ValueError(f"trajectory frame[{fi}] must be an object mapping arm -> target")
+                unknown_arms = set(frame) - set(ARMS)
+                if unknown_arms:
+                    raise ValueError(f"trajectory frame[{fi}] has unknown keys: {sorted(unknown_arms)} (expected 'left' and/or 'right')")
+                if not frame:
+                    raise ValueError(f"trajectory frame[{fi}] must specify 'left' and/or 'right'")
                 target = dict(target)
                 end_grip = dict(end_grip)
                 for arm in ARMS:
@@ -349,6 +372,13 @@ class MotionExecutor:
                         continue
                     touched.add(arm)
                     dest = frame[arm]
+                    if not isinstance(dest, dict):
+                        raise ValueError(f"trajectory frame[{fi}][{arm!r}] must be an object with 'q', 'pose', and/or 'opening'")
+                    unknown_keys = set(dest) - {"q", "pose", "opening"}
+                    if unknown_keys:
+                        raise ValueError(f"trajectory frame[{fi}][{arm!r}] has unknown keys: {sorted(unknown_keys)} (allowed: 'q', 'pose', 'opening')")
+                    if not any(k in dest for k in ("q", "pose", "opening")):
+                        raise ValueError(f"trajectory frame[{fi}][{arm!r}] must include at least one of 'q', 'pose', 'opening'")
                     if "q" in dest:
                         target[arm] = _vector(dest["q"], 6)
                         desired[arm] = kin.fk_flange_pose(arm, target[arm])
@@ -370,8 +400,22 @@ class MotionExecutor:
                 arms = ARMS
             if kind in ("move_ee", "move_delta", "gripper") and not arms:
                 raise ValueError(f"{kind} requires left and/or right")
+            allowed_arm_keys = {
+                "gripper": {"opening"},
+                "move_ee": {"pose", "q", "opening"},
+                "move_delta": {"delta_xyz", "quat", "opening"},
+                "home": {"opening"},
+            }.get(kind)
             for arm in arms:
                 dest = spec.get(arm, {})
+                if not isinstance(dest, dict):
+                    raise ValueError(f"{kind}[{arm!r}] must be an object (e.g. {{'opening': 0.0}}), got {type(dest).__name__}")
+                if allowed_arm_keys is not None:
+                    unknown_keys = set(dest) - allowed_arm_keys
+                    if unknown_keys:
+                        raise ValueError(f"{kind}[{arm!r}] has unknown keys: {sorted(unknown_keys)} (allowed: {sorted(allowed_arm_keys)})")
+                if kind == "gripper" and "opening" not in dest:
+                    raise ValueError(f"gripper[{arm!r}] requires 'opening' in [0, 1]")
                 if "opening" in dest:
                     end_grip[arm] = _number_range(dest["opening"], 0, 1, "opening")
                 if kind == "home":
@@ -623,7 +667,7 @@ class MotionExecutor:
         for k in ("deadline_step", "min_reserve_steps"):
             if k in guards and (type(guards[k]) is not int or guards[k] < 0):
                 raise ValueError(f"{k} must be a nonnegative integer")
-        for k in ("exclude_ids", "contact_ids", "contact_pairs"):
+        for k in ("exclude_ids", "contact_ids", "contact_pairs", "support_ids"):
             if k in guards and (not isinstance(guards[k], (list, tuple)) or not all(isinstance(x, str) for x in guards[k])):
                 raise ValueError(f"{k} must be a list of IDs")
         for k, maximum in (("max_track_err_mm", 500), ("max_joint_err_rad", 2), ("pos_tol_mm", 150),
@@ -695,7 +739,7 @@ class MotionExecutor:
                     for arm in segment.arms:
                         if grip[arm] >= .95 and arm in planned:
                             planned.pop(arm)
-                            segment.guards.setdefault("_release_thresholds", {})[arm] = 84.5
+                            segment.guards.setdefault("_release_thresholds", {})[arm] = 82.0
                         elif spec.get("release_gap_mm") is not None and arm in planned:
                             threshold = _number_range(spec["release_gap_mm"], 1, 88, "release_gap_mm")
                             if threshold <= self._measured_gap(obs, arm) + 1 or _gap_mm(grip[arm]) < threshold:
@@ -826,6 +870,21 @@ class MotionExecutor:
                     return {"reason": "gripper_unreached", "arm": arm, "opening": measured}
         return self._gap_guard(obs, segment.guards, "expect_gap_mm", segment.arms)
 
+    def _carry_gap_guards(self, obs, segment):
+        guards = segment.guards
+        if (obs.get("task") != "make_toast" or segment.kind not in ("move_ee", "move_delta")
+                or not self.attachments or not segment.frames):
+            return guards
+        # A registered slice on a closed hand should still separate the fingertips.
+        # Use existing ticks, including custom rt.run paths that omit carry guards.
+        closed = [arm for arm in segment.arms if arm in self.attachments
+                  and _gap_mm(segment.frames[-1][1][arm]) == 0
+                  and _gap_mm(obs.get("grip_commands", {}).get(arm, 1.0)) == 0]
+        bands = guards.get("keep_gap_mm", {})
+        if not closed or not isinstance(bands, dict):
+            return guards
+        return {**guards, "keep_gap_mm": {**dict.fromkeys(closed, (1.0, 88.0)), **bands}}
+
     def run(self, obs, plan, show, show_on_stop, *, stop_after=None):
         segments = plan.segments if stop_after is None else plan.segments[:stop_after]
         spent, stale = 0, False
@@ -845,7 +904,8 @@ class MotionExecutor:
                 if any(np.max(np.abs(actual[a] - segment.start[a])) > .18 for a in ARMS):
                     stop = {"reason": "tracking_deviation", "at_step": index, "at_tick": 0}
                     return self.reply(obs, spent, show=show_on_stop, arms=segment.arms, stopped=stop, stale=True)
-            stop = (self._gap_guard(obs, segment.guards, "keep_gap_mm", segment.arms)
+            gap_guards = self._carry_gap_guards(obs, segment)
+            stop = (self._gap_guard(obs, gap_guards, "keep_gap_mm", segment.arms)
                     or self._gap_guard(obs, segment.guards, "keep_opening", segment.arms))
             if stop:
                 stop.update(at_step=index, at_tick=0)
@@ -871,7 +931,7 @@ class MotionExecutor:
                         break
                     stop = {"reason": "episode_end" if obs.get("episode_end") else "budget_exhausted"}
                     break
-                stop = (self._gap_guard(obs, segment.guards, "keep_gap_mm", segment.arms)
+                stop = (self._gap_guard(obs, gap_guards, "keep_gap_mm", segment.arms)
                         or self._gap_guard(obs, segment.guards, "keep_opening", segment.arms))
                 if stop:
                     break
@@ -936,10 +996,15 @@ class MotionExecutor:
                     self.set_attachment(arm, [])
                 elif not stop:
                     stop = {"reason": "gripper_unreached", "arm": arm, "required_gap_mm": threshold}
-            if not stop:
-                for arm, caps in segment.guards.get("_attach_on_close", {}).items():
-                    self.set_attachment(arm, caps)
-                    grasp_gaps[arm] = self._measured_gap(obs, arm)
+            attachments = segment.guards.get("_attach_on_close", {})
+            # A paired close can miss on one side while the other is already holding.
+            if not stop or (len(attachments) == 2 and stop["reason"] == "unexpected_gap"):
+                for arm, caps in attachments.items():
+                    gap = self._measured_gap(obs, arm)
+                    low, high = segment.guards["expect_gap_mm"][arm]
+                    if low <= gap <= high:
+                        self.set_attachment(arm, caps)
+                        grasp_gaps[arm] = gap
             if segment.kind == "gripper":
                 for arm in segment.arms:
                     target = segment.frames[-1][1][arm]

@@ -24,7 +24,7 @@ from openrua.sessions.core import Session, initial_state
 from openrua.sessions.execution import Execution, StdioTransport
 from openrua.sessions.store import SQLiteStore
 
-from robodojo_rua.agent.prompts import build_codex_task_prompt
+from robodojo_rua.agent.prompts import build_codex_task_prompt, build_workspace_guide
 from robodojo_rua.agent.sandbox import connect_gateway, model_gateway, sandbox_command
 from robodojo_rua.agent.setup_codex import write_chatgpt_profile, write_profile
 from robodojo_rua.agent.task_registry import resolve_task
@@ -119,6 +119,12 @@ async def run(run_dir, profile, socket, task, seconds, model, model_socket, *,
     has_perception = perception_socket is not None
     grid = _stage_workspace(
         workspace, tool, public_socket, head_frame, perception_socket=perception_socket
+    )
+    (workspace / "GUIDE.md").write_text(
+        build_workspace_guide(
+            tool, public_socket, Path("/workspace"), initial_observation,
+            has_perception=has_perception, include_task_skill=include_task_skill,
+        )
     )
     camera_images = [("head with 40px pixel grid", Path("/workspace") / grid.name)]
     protocol.initial_images = [frame for _, frame in camera_images]
